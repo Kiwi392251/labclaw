@@ -2,7 +2,7 @@
 
 # `labclaw`
 
-**Lightweight, Open-Source, BYOK AI Research Agent CLI**
+**Lightweight, Open-Source, BYOK AI Research Agent CLI**<br>
 *An open-source, local-first alternative to ClawsGO Science — built for researchers with a laptop, a cheap API key, and a university GPU server.*
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
