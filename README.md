@@ -7,7 +7,7 @@
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Version](https://img.shields.io/badge/version-0.2.0-10B981.svg)](pyproject.toml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Zero Docker](https://img.shields.io/badge/Docker-Not%20Required-1B365D.svg)](#no-docker-local--detached-ssh)
 [![Dependencies: 7](https://img.shields.io/badge/runtime%20deps-7%20lightweight%20pkgs-2B6CB0.svg)](pyproject.toml)
 
@@ -163,4 +163,8 @@ uv build
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+**GNU Affero General Public License v3.0 (AGPL-3.0-or-later)** — Copyright © 2026 Tony Hu ([Kiwi392251](https://github.com/Kiwi392251)). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+- Free and open-source for researchers, students, labs, and open-source projects.
+- Under AGPL-3.0 Section 13, anyone who modifies `labclaw` and offers it as a hosted/SaaS/wrapper service must disclose the full corresponding source code under AGPL-3.0 and preserve attribution.
+- For closed-source commercial licensing inquiries, open a discussion or issue on [Kiwi392251/labclaw](https://github.com/Kiwi392251/labclaw).

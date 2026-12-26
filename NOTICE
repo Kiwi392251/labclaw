@@ -1,0 +1,22 @@
+labclaw — Evidence-First Academic Group-Meeting PPTX & Research Agent CLI
+Copyright (c) 2026 Tony Hu (https://github.com/Kiwi392251/labclaw)
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU Affero General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option) any
+later version (AGPL-3.0-or-later).
+
+Key Notice for Downstream Distribution & Hosted / SaaS Wrappers:
+1. Source Disclosure (AGPL-3.0 Section 13): If you modify this software and run
+   it to provide a network service (including web apps, APIs, cloud agents, or
+   hosted wrappers), you must prominently offer all users interacting with it
+   access to the complete Corresponding Source under the AGPL-3.0 license.
+2. Attribution & Brand: Retain this NOTICE file and copyright attribution. Do
+   not use the "labclaw" name or author identity to imply official endorsement
+   of third-party forks or commercial wrappers without written permission.
+3. Commercial Licensing: If you wish to incorporate labclaw into a proprietary
+   or closed-source commercial product without AGPL-3.0 obligations, please
+   contact the author via https://github.com/Kiwi392251/labclaw.
+
+Note: Versions tagged v0.1.0 through v0.2.0 were previously released under the
+MIT License; all subsequent commits and releases are licensed under AGPL-3.0.
