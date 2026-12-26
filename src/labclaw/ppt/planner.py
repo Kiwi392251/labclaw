@@ -393,7 +393,7 @@ def build_deterministic_deck_spec(
             section="05 · 下周计划" if zh else "05 · NEXT STEPS",
             title="下周研究计划与组会讨论点" if zh else "Next-Week Plan & Open Questions",
             bullets=next_bullets,
-            speaker_notes="Prepared automatically by labclaw for advisor & lab group discussion.",
+            speaker_notes="Key discussion items and next-week milestones for advisor & lab group review.",
         )
     )
 
