@@ -216,8 +216,8 @@ def classify_failure(
     if timed_out or exit_code == 124:
         return "timeout", "Experiment exceeded configured timeout limit."
     if exit_code == 137 or "out of memory" in lower or "cuda out of memory" in lower or "oom" in lower:
-        detail = f" ({diag.headline}{loc})" if diag.headline else ""
-        return "oom", f"Process terminated due to memory/VRAM exhaustion (OOM / SIGKILL){detail}."
+        detail = f": {diag.headline}{loc}" if diag.headline else ""
+        return "oom", f"Memory/VRAM exhaustion (OOM / SIGKILL){detail}."
     if "modulenotfounderror" in lower or "importerror" in lower or "command not found" in lower:
         if diag.missing_module:
             pkg_hint = (

@@ -60,6 +60,7 @@ def _parse_work(work: dict[str, Any]) -> PaperCandidate:
     html_url = f"https://arxiv.org/html/{arxiv_id}" if arxiv_id else None
     if arxiv_id and not pdf_url:
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}.pdf"
+    is_retracted = bool(work.get("is_retracted"))
     return PaperCandidate(
         title=str(work.get("display_name") or work.get("title") or "").strip(),
         authors=authors,
@@ -72,6 +73,8 @@ def _parse_work(work: dict[str, Any]) -> PaperCandidate:
         pdf_url=str(pdf_url) if pdf_url else None,
         html_url=html_url,
         citation_count=work.get("cited_by_count"),
+        is_retracted=is_retracted,
+        retraction_detail="Marked as retracted in OpenAlex." if is_retracted else None,
         source="openalex",
     )
 

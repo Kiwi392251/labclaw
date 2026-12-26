@@ -2,161 +2,133 @@
 
 # `labclaw`
 
-**Lightweight, Open-Source, BYOK AI Research Agent CLI**<br>
-*An open-source, local-first alternative to ClawsGO Science — built for researchers with a laptop, a cheap API key, and a university GPU server.*
+**Turn a Messy Week of Papers, Git Diffs, Experiment Figures & OOM Crashes into a Tutor-Ready 16:9 Group-Meeting `.pptx` in 10 Seconds.**<br>
+*Evidence-First Academic Group-Meeting PPTX & Experiment Post-Mortem Engine — Standalone CLI, Zero-Key Offline Mode, or MCP & Skill for Claude Code / Cursor / Codex / Antigravity.*
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Version](https://img.shields.io/badge/version-0.2.0-10B981.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Zero Docker](https://img.shields.io/badge/Docker-Not%20Required-1B365D.svg)](#no-docker-local--detached-ssh)
 [![Dependencies: 7](https://img.shields.io/badge/runtime%20deps-7%20lightweight%20pkgs-2B6CB0.svg)](pyproject.toml)
 
-**Zero Cloud Subscription · Two-Layer Anti-Hallucination · Lid-Close Zero-Waste Resume · One-Click Academic Group-Meeting `.pptx`**
+**Zero Hallucinated DOIs or Metrics · Retraction Blocker · Speaker-Notes Provenance · Custom Lab `.pptx` Masters · MCP + Skill + BYOK CLI**
 
 </div>
 
 ---
 
-### Real Run Output — 5 Autonomous Phases, 3 Blocked Hallucinations, 9-Slide PPTX, Total Cost: **`$0.0299` (≈ ¥0.21)**
-
-<p align="center">
-  <img src="docs/assets/pptx_showcase.png" alt="labclaw auto-generated 9-slide academic group meeting PPTX showcase" width="100%" />
-</p>
-
-<p align="center">
-  <img src="docs/assets/terminal_proof.svg" alt="labclaw live terminal run showing $0.0299 cost, 39/40 verified papers, and 3 blocked ungrounded claims" width="100%" />
-</p>
-
----
-
-## Why `labclaw`?
-
-Most commercial AI research platforms lock you into opaque cloud VMs and steep monthly plans; most open-source weekend scripts hallucinate DOIs, require root Docker on university clusters, and burn your API balance whenever Wi-Fi drops.
-
-`labclaw` solves the exact daily pain points of graduate students and computational researchers:
-
-| Pain Point | How `labclaw` v0.1 Solves It |
-| --- | --- |
-| **Fake Papers & Fabricated Numbers** | **Two-Layer Anti-Hallucination**: Layer 1 live-verifies every paper against **Crossref / OpenAlex / arXiv** (enforcing title similarity `>= 0.75`); Layer 2 requires verbatim `evidence_snippet` quotes checked against cached **arXiv official HTML** (preserving tables & original TeX equations via `lxml.html`, falling back to `pypdf`), blocking *"real paper, fake numbers"* before they ever reach your BibTeX or slides. |
-| **Laptop Lid-Close / Wi-Fi Drops** | **SQLite WAL Step-Wise Checkpointing**: Every LLM turn, tool call, and message is persisted atomically in `.labclaw/state.db`. Network drops (`PAUSED_NETWORK`) or Ctrl+C (`PAUSED_USER`) pause cleanly; `labclaw resume` picks up at the exact next step with **zero wasted tokens**. |
-| **Runaway API Bills** | **Hard Budget Circuit-Breaker**: Pre-flight & post-flight token accounting against built-in + custom model pricing tables. Hit `--max-budget 0.50`? `labclaw` checkpoints `PAUSED_BUDGET` instead of draining your card; raise the cap anytime and `resume`. |
-| **No Root / No Docker on Lab GPUs** | **Docker-Free Local + Detached SSH**: Runs locally in isolated project `venv`s with tiered safety guardrails (`rm -rf`, path traversal, and `~/.ssh` reads are hard-blocked). On lab GPU servers, invokes native `ssh` (inheriting `~/.ssh/config`, `ProxyJump`, and `ssh-agent`) + bidirectional `rsync`/`scp` fallback (works on macOS, Linux, and native Windows OpenSSH) with a POSIX `nohup`/`setsid` wrapper so **GPU jobs keep running after you close your laptop**. |
-| **Friday Night Group-Meeting Slides** | **One-Click Academic `.pptx`**: `labclaw ppt --days 7` aggregates the past week's verified papers, grounded claims, experiment figures, metrics, and **honest failure post-mortems** into a deterministic 16:9 academic deck with verified DOI footnotes and speaker notes (`--lang zh\|en`, `--template`, or zero-token `--no-llm`). |
-| **Vendor Lock-In / Bloat** | **Pure-`httpx` BYOK (7 Runtime Deps)**: No LangChain, no LiteLLM, no Paramiko, no Docker SDK. Native presets for **OpenAI, DeepSeek, Zhipu GLM, Anthropic Claude, OpenRouter, and local Ollama/vLLM** with SSE streaming for reasoning models. API keys stay strictly in env vars. |
-
----
-
-## 30-Second Quickstart
-
-Requires **Python 3.11+**.
-
-### Install
+### Try It in 3 Seconds — Zero API Keys, Zero Network, Real 16:9 `.pptx` Output
 
 ```bash
-# Once published to PyPI:
-pip install labclaw
-# or run without installing:
-uvx labclaw --version
-
-# Or install from source right now:
-git clone https://github.com/Kiwi392251/labclaw.git && cd labclaw
-uv sync
+git clone https://github.com/Kiwi392251/labclaw.git && cd labclaw && uv sync
+uv run labclaw demo --lang zh        # or --lang en
 ```
 
-### 1. Initialize a Research Workspace with One-Click Model Preset
+`labclaw demo` spins up a realistic miniature research repo (3 Git commits, real metrics, a high-res PNG curve, a CUDA OOM traceback, NaN divergence, and a deliberately retracted BibTeX entry), runs the deterministic evidence scanner + guards, and renders `group_meeting_demo.pptx` in ~2 seconds.
 
-Pick any BYOK preset: `glm` | `deepseek` | `openai` | `claude` | `openrouter` | `ollama`:
+<p align="center">
+  <img src="docs/assets/pptx_showcase.png" alt="labclaw auto-generated academic group meeting PPTX showcase" width="100%" />
+</p>
+
+<p align="center">
+  <img src="docs/assets/terminal_proof.svg" alt="labclaw live terminal run showing $0.0299 cost, verified papers, and blocked ungrounded claims" width="100%" />
+</p>
+
+---
+
+## Why `labclaw` Instead of Generic AI Slide Generators?
+
+Generic slide tools (Gamma, Kimi PPT, or prompting an agent to write slides from scratch) turn a hand-written prompt into pretty marketing slides — and fail miserably in real lab meetings:
+
+| What Goes Wrong on Thursday Night | How `labclaw` v0.2 Solves It |
+| --- | --- |
+| **80% of the work is digging up files across 4 places** | **Evidence-First Directory Scanner (`labclaw weekly ./your-repo`)**: Point `labclaw` at *any* existing ML/science directory (no `init` required). It automatically mines the past 7 days of **`git log`/`diff`**, **`metrics.json`/CSV tables**, **real high-res PNG/JPG charts**, **OOM/NaN/traceback crash logs**, and **local `.bib`/PDFs**. |
+| **AI fabricates metrics, DOIs, or fake charts in front of your advisor** | **Dual Anti-Hallucination & Full Provenance**: Every citation passes **Crossref + OpenAlex + arXiv** live identity, title-similarity (`>= 0.75`), and **Retraction Guard** checks; every experimental number passes deterministic **Metric Grounding (`metric_guard`)**; every slide's **Speaker Notes** embeds exact file paths, Git commit hashes, DOI links, and verbatim snippets so you can answer advisor follow-ups on the spot. |
+| **Generic AI hides negative results & crashes** | **Honest Failure Post-Mortem Slides**: Automatically parses `stderr.log` / `slurm-*.err` tracebacks, `CUDA out of memory`, and `NaN` divergence into a dedicated burgundy **Failure Retrospective** slide with exact failing file/line numbers. |
+| **Web PPT tools break lab templates or export uneditable images** | **Native Editable `python-pptx`**: Real editable PowerPoint/WPS tables, native text frames with East Asian `<a:ea>` font slots, aspect-ratio-preserved figures, **GB/T 7714-2015 / APA 7th / IEEE** footnotes, and `--template your_lab_master.pptx`. |
+| **Already using Claude Code / Cursor / Antigravity?** | **Zero-Dependency MCP Server (`labclaw mcp`) + `SKILL.md`**: Plug `labclaw` directly into your existing coding agent (no second API key!) as your deterministic verification & weekly PPTX backend — or run standalone BYOK with cheap models (~`$0.02`/run). |
+
+---
+
+## Usage Mode 1 — Point at Any Existing Research Repo (Zero Setup, `$0.00`)
+
+Works on any Git/Python/ML project folder right now — no `labclaw init`, no API key required:
+
+```bash
+# Scan the past 7 days of your current project and build a 16:9 weekly group-meeting deck
+labclaw weekly ./my-ml-project --days 7 --lang zh --cite-style gbt7714
+
+# Use your lab's official PowerPoint master template, English slides, APA 7th footnotes
+labclaw weekly ./my-ml-project --days 7 --lang en --cite-style apa7 --template lab_master.pptx
+
+# Fully offline mode (skip live Crossref/OpenAlex checks)
+labclaw weekly ./my-ml-project --offline
+
+# Audit any existing .bib, .tex, or .md file for fake DOIs, title mismatches & retractions
+labclaw verify paper/references.bib
+labclaw verify draft.md --json
+```
+
+---
+
+## Usage Mode 2 — Plug Into Claude Code / Cursor / Codex / Antigravity (MCP & Skill)
+
+Already paying for Claude Code, Cursor, Codex, or Antigravity? Don't pay twice for LLM tokens — attach `labclaw` as a **zero-dependency stdio MCP Server** or installable **Agent Skill** ([skills/labclaw/SKILL.md](skills/labclaw/SKILL.md)):
+
+### MCP Configuration (`.mcp.json` / Cursor / Claude Code / Antigravity)
+
+```json
+{
+  "mcpServers": {
+    "labclaw": {
+      "command": "labclaw",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed deterministic MCP tools:
+- `labclaw_weekly_ppt` — Scan any project folder → natively editable 16:9 `.pptx` with provenance notes
+- `labclaw_scan_project_evidence` — Read-only extraction of Git diffs, metrics, PNG charts, crash logs & local citations
+- `labclaw_verify_file_citations` — Audit `.bib` / `.tex` / `.md` for fabricated DOIs, title mismatches & retractions
+- `labclaw_search_verify_papers` — Free OpenAlex/arXiv retrieval + retraction filter + GB/T 7714 / APA 7th / BibTeX export
+- `labclaw_read_paper_fulltext` — arXiv official HTML first (preserving equations & tables), falling back to PDF
+- `labclaw_run_experiment` — Guarded local Python execution with traceback & failing-line diagnostics
+
+---
+
+## Usage Mode 3 — Full BYOK Autonomous Research CLI + Detached SSH GPU Runner
+
+Want an autonomous, lid-close-resumable research loop with a hard USD budget ceiling? Pick any BYOK preset (`glm` | `deepseek` | `openai` | `claude` | `openrouter` | `ollama`):
 
 ```bash
 mkdir my-study && cd my-study
-
-# Example A: DeepSeek
-labclaw init --preset deepseek --name "KV Cache Study" --author "Your Name" --lab "AI Lab"
-export DEEPSEEK_API_KEY="sk-..."
-
-# Example B: Zhipu GLM-5.3-Flash (~¥0.2 per full 5-phase run, streaming + low reasoning pre-configured)
 labclaw init --preset glm --name "KV Cache Study" --author "Your Name" --lab "AI Lab"
-export ZHIPU_API_KEY="your-key.secret"
-
-# Example C: OpenAI / Claude / Local Ollama
-labclaw init --preset openai    # export OPENAI_API_KEY="sk-..."
-labclaw init --preset claude    # export ANTHROPIC_API_KEY="sk-ant-..."
-labclaw init --preset ollama    # local http://localhost:11434/v1, no key needed
-```
-
-Verify your environment:
-
-```bash
+export ZHIPU_API_KEY="your-key.secret"   # or DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
 labclaw config doctor
-```
 
-### 2. Run End-to-End (or Zero-Token Mode First!)
+# Free zero-token literature search & GB/T 7714 / APA 7th / BibTeX citation export
+labclaw lit "kv cache compression" --top-k 3 --no-llm --format gbt7714
 
-```bash
-# Try zero-token mode first (costs $0.00 — free OpenAlex/arXiv + live DOI check + HTML/PDF download):
-labclaw lit "kv cache compression" --top-k 3 --no-llm
-labclaw ppt --days 7 --lang en --no-llm
-
-# Or run the full 5-phase autonomous workflow with a strict USD cap:
+# Full 5-phase autonomous workflow (literature -> plan -> experiment -> analyze -> ppt)
+# with SQLite WAL resumability, isolated venv auto-install, traceback diagnostics & hard budget cap
 labclaw run "Compare KV cache retention ratios on synthetic recall & latency" \
-  --max-budget 0.20 \
-  --ppt
+  --max-budget 0.20 --auto-approve --ppt
 
-# Closed your laptop, lost Wi-Fi, pressed Ctrl+C, or hit --max-budget?
-labclaw resume                       # reconnect & continue with zero wasted spend
-labclaw resume --max-budget 0.50     # lift PAUSED_BUDGET cap and continue
+# Closed your laptop, hit Wi-Fi drop, hit --max-budget, or hit step cap?
+labclaw resume                       # zero wasted tokens
+labclaw resume --max-budget 0.50     # lift PAUSED_BUDGET cap
+labclaw resume --skip-phase          # skip a stuck phase cleanly to analyze/ppt
 ```
 
----
+### No-Docker Local & Detached SSH
 
-## No-Docker Local & Detached SSH Execution
-
-`labclaw` uses your native system `ssh`, so `~/.ssh/config` aliases, `ProxyJump` university bastions, MFA/keys, and `ssh-agent` work out of the box:
-
-```sshconfig
-# ~/.ssh/config
-Host lab-gpu
-    HostName 10.0.12.88
-    User student
-    ProxyJump bastion.university.edu
-    IdentityFile ~/.ssh/id_ed25519
-    ControlMaster auto
-    ControlPath ~/.ssh/cm-%r@%h:%p
-    ControlPersist 10m
-```
-
-Verify connectivity and sync transport (`rsync` if available on both sides, automatic Windows-safe relative-path `scp` fallback otherwise):
+`labclaw` uses native system `ssh` (inheriting `~/.ssh/config`, `ProxyJump`, and `ssh-agent`) + bidirectional `rsync`/`scp` fallback (macOS, Linux, Windows OpenSSH) with a POSIX `setsid`/`nohup` wrapper so **GPU jobs survive laptop lid-close** and silent OOM kills (`SIGKILL`) are detected automatically:
 
 ```bash
 labclaw config ssh-test lab-gpu
 labclaw run "Sweep sparse retention ratios on 32k context" --ssh lab-gpu --max-budget 1.0 --ppt
-```
-
-When you close your laptop mid-training, the detached POSIX wrapper (`_labclaw_run.sh`) keeps the remote GPU process alive, writes `status`/`exit_code`/`metrics.json`/`artifacts/`, and detects silent OOM kills (`SIGKILL`). Running `labclaw resume` the next morning reconnects, syncs logs and figures back into `experiments/`, and resumes the state machine automatically.
-
----
-
-## Git-Style Workspace Layout
-
-Every research topic stays cleanly self-contained inside your project folder:
-
-```text
-my-study/
-├── .labclaw/
-│   ├── config.toml            # Model preset, budget, SSH host (never stores API keys)
-│   └── state.db               # SQLite WAL checkpoints, citation ledger & budget ledger
-├── papers/
-│   ├── library.bib            # Strictly verified BibTeX entries only
-│   ├── digest.md              # Grounded summaries & verbatim evidence snippets
-│   └── pdfs/                  # Cached arXiv HTML markdown & fallback PDFs
-├── experiments/
-│   └── exp_<id>/
-│       ├── script.py          # Experiment script
-│       ├── metrics.json       # Structured quantitative results
-│       ├── stdout.log / stderr.log
-│       └── artifacts/         # Auto-registered .png figures & .csv tables
-└── reports/
-    ├── run_<id>.md            # Citation-audited research log
-    └── group_meeting_*.pptx   # 16:9 academic group-meeting slides
 ```
 
 ---
@@ -165,42 +137,29 @@ my-study/
 
 | Command | Description |
 | --- | --- |
-| `labclaw init [--preset ...]` | Initialize a local `.labclaw/` research workspace with one-click model preset |
-| `labclaw config doctor` | Check BYOK env vars and local `ssh` / `rsync` / `scp` / `uv` availability |
-| `labclaw config ssh-test <host>` | Verify non-interactive SSH connectivity & `rsync`/`scp` transport |
-| `labclaw lit "<query>" [--no-llm]` | Search OpenAlex & arXiv, live-verify DOIs/arXiv IDs, fetch Top-K HTML/PDF |
-| `labclaw exp "<title>" [--script ... --ssh ...]` | Run an existing script or bounded experiment debug loop locally or over SSH |
-| `labclaw run "<goal>" [--ssh ... --max-budget ... --ppt]` | Run staged state machine (`literature -> plan -> experiment -> analyze -> ppt`) |
-| `labclaw resume [run_id] [--max-budget ...]` | Recover from sleep/network drop/SSH wait/budget pause with zero wasted spend |
+| `labclaw demo [--lang zh\|en]` | Zero-key offline 3-second showcase generating a real 16:9 weekly `.pptx` |
+| `labclaw weekly [DIR] [--days 7 --cite-style ... --template ...]` | Scan any existing project repo (git, metrics, figures, crash logs, `.bib`/PDF) → `.pptx` |
+| `labclaw verify <FILE> [--json]` | Live-audit DOIs, arXiv IDs & BibTeX entries for fabrications, mismatches & retractions |
+| `labclaw mcp [--cwd DIR]` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio |
+| `labclaw init [--preset ...]` | Initialize a `.labclaw/` BYOK workspace (SQLite WAL + artifact dirs) |
+| `labclaw lit "<query>" [--no-llm --format gbt7714\|apa7\|bibtex]` | Free OpenAlex/arXiv search, DOI/retraction verification & HTML/PDF reading |
+| `labclaw exp "<title>" [--script ... --ssh ...]` | Guarded local venv or detached SSH experiment with structured traceback diagnostics |
+| `labclaw run "<goal>" [--ssh ... --max-budget ... --ppt]` | Staged 5-phase autonomous research loop with budget & step circuit-breakers |
+| `labclaw resume [run_id] [--max-budget ... --skip-phase]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses |
 | `labclaw status [--run id] [--failures]` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures |
-| `labclaw ppt [--days 7 --lang zh\|en --template ... --no-llm]` | Generate weekly academic group-meeting `.pptx` from SQLite evidence |
+| `labclaw ppt [--days 7 --cite-style ... --template ...]` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence |
+| `labclaw config doctor` / `ssh-test <host>` | Verify BYOK env vars, local tools, and SSH `rsync`/`scp` readiness |
 
 ---
 
-## v0.1 Scope & Roadmap
-
-`labclaw` is intentionally lightweight and transparent about what v0.1 does well today vs. what comes next:
-
-- **What v0.1 excels at today**: Free CS/AI/math/physics literature discovery & live DOI/arXiv verification, arXiv HTML full-text reading with verbatim `evidence_snippet` grounding, standalone local/SSH experiment scripts with lid-close recovery, hard USD budget protection, and weekly 16:9 academic `.pptx` slide generation.
-- **Planned for v0.2+** *(PRs and Issues welcome!)*:
-  - Running experiments directly inside existing multi-file Git/PyTorch repositories (diff-aware edits + W&B/TensorBoard ingestion)
-  - Optional local browser workbench (`labclaw ui`) sharing the same `.labclaw/state.db`
-  - Zotero library sync & PubMed/Semantic Scholar literature adapters
-  - Slurm / PBS cluster job submission alongside plain SSH
-
----
-
-## Development & Publishing to PyPI
+## Development & Tests
 
 ```bash
 uv sync
 uv run ruff check src tests
 uv run pytest -v
-uv build   # builds dist/labclaw-0.1.0.tar.gz and dist/labclaw-0.1.0-py3-none-any.whl
+uv build
 ```
-
-To publish `v0.1.0` to PyPI:
-1. Configure PyPI Trusted Publishing with [.github/workflows/release.yml](.github/workflows/release.yml) and publish a GitHub Release tagged `v0.1.0`, or run `uv publish` locally with a PyPI API token.
 
 ## License
 

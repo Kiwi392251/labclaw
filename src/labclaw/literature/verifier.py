@@ -41,18 +41,35 @@ class PaperVerifier:
             follow_redirects=True,
         )
 
-    def _lookup_crossref_title(self, doi: str) -> str | None:
+    def _lookup_crossref_meta(self, doi: str) -> tuple[str | None, bool, str | None]:
+        """Return (title, is_retracted, retraction_detail) from Crossref Works API."""
         try:
             resp = self._crossref.get(f"{CROSSREF_WORKS_URL}/{doi}")
         except httpx.HTTPError:
-            return None
+            return None, False, None
         if resp.status_code != 200:
-            return None
+            return None, False, None
         msg = (resp.json() or {}).get("message") or {}
         titles = msg.get("title") or []
-        if isinstance(titles, list) and titles:
-            return str(titles[0]).strip()
-        return None
+        title = str(titles[0]).strip() if isinstance(titles, list) and titles else None
+
+        retracted = False
+        retraction_note: str | None = None
+        for upd in msg.get("update-to") or []:
+            if not isinstance(upd, dict):
+                continue
+            utype = str(upd.get("type") or "").lower()
+            ulabel = str(upd.get("label") or "").lower()
+            if "retract" in utype or "retract" in ulabel or "withdraw" in utype:
+                retracted = True
+                retraction_note = f"Crossref update-to notice: {upd.get('label') or upd.get('type')}"
+                break
+        if not retracted:
+            rel = msg.get("relation") or {}
+            if isinstance(rel, dict) and rel.get("is-retracted-by"):
+                retracted = True
+                retraction_note = "Crossref relation: is-retracted-by notice present."
+        return title, retracted, retraction_note
 
     def verify(
         self,
@@ -60,19 +77,55 @@ class PaperVerifier:
         *,
         arxiv_prefetched: dict[str, PaperCandidate] | None = None,
     ) -> VerificationResult:
-        """Verify DOI first (Crossref -> OpenAlex fallback), then arXiv ID, enforcing title match."""
+        """Verify DOI first (Crossref -> OpenAlex fallback), then arXiv ID, enforcing title match & retraction guard."""
         doi = normalize_doi(candidate.doi)
+        arxiv_id = normalize_arxiv_id(candidate.arxiv_id)
+
+        # 0) Immediate retraction intercept if upstream metadata already flagged retraction
+        if candidate.is_retracted:
+            return VerificationResult(
+                status="retracted",
+                source=candidate.source,
+                canonical_doi=doi,
+                canonical_arxiv_id=arxiv_id,
+                matched_title=candidate.title,
+                similarity=1.0,
+                is_retracted=True,
+                detail=candidate.retraction_detail or "Paper is flagged as RETRACTED by OpenAlex.",
+            )
+
         if doi:
             # 1) Try Crossref authoritative DOI metadata
-            cr_title = self._lookup_crossref_title(doi)
+            cr_title, cr_retracted, cr_retract_note = self._lookup_crossref_meta(doi)
+            if cr_retracted:
+                return VerificationResult(
+                    status="retracted",
+                    source="crossref",
+                    canonical_doi=doi,
+                    canonical_arxiv_id=arxiv_id,
+                    matched_title=cr_title or candidate.title,
+                    similarity=title_similarity(candidate.title, cr_title) if (cr_title and candidate.title) else 1.0,
+                    is_retracted=True,
+                    detail=cr_retract_note or f"DOI '{doi}' is RETRACTED according to Crossref.",
+                )
             if cr_title:
+                if not candidate.title.strip():
+                    return VerificationResult(
+                        status="verified_doi",
+                        source="crossref",
+                        canonical_doi=doi,
+                        canonical_arxiv_id=arxiv_id,
+                        matched_title=cr_title,
+                        similarity=1.0,
+                        detail=f"Crossref DOI resolved to '{cr_title}'",
+                    )
                 sim = title_similarity(candidate.title, cr_title)
                 if sim >= TITLE_MATCH_THRESHOLD:
                     return VerificationResult(
                         status="verified_doi",
                         source="crossref",
                         canonical_doi=doi,
-                        canonical_arxiv_id=normalize_arxiv_id(candidate.arxiv_id),
+                        canonical_arxiv_id=arxiv_id,
                         matched_title=cr_title,
                         similarity=sim,
                         detail=f"Crossref DOI verified (title similarity={sim:.2f})",
@@ -89,12 +142,33 @@ class PaperVerifier:
                     ),
                 )
 
-            # 2) OpenAlex DOI fallback (covers DataCite / arXiv 10.48550 DOIs)
+            # 2) OpenAlex DOI fallback (covers DataCite / arXiv 10.48550 DOIs & retraction status)
             try:
                 oa_hit = self.openalex.lookup_doi(doi)
             except NetworkInterruptedError:
                 oa_hit = None
+            if oa_hit and oa_hit.is_retracted:
+                return VerificationResult(
+                    status="retracted",
+                    source="openalex",
+                    canonical_doi=doi,
+                    canonical_arxiv_id=normalize_arxiv_id(candidate.arxiv_id or oa_hit.arxiv_id),
+                    matched_title=oa_hit.title,
+                    similarity=title_similarity(candidate.title, oa_hit.title) if candidate.title.strip() else 1.0,
+                    is_retracted=True,
+                    detail=oa_hit.retraction_detail or f"DOI '{doi}' is RETRACTED according to OpenAlex.",
+                )
             if oa_hit and oa_hit.title:
+                if not candidate.title.strip():
+                    return VerificationResult(
+                        status="verified_doi",
+                        source="openalex",
+                        canonical_doi=doi,
+                        canonical_arxiv_id=normalize_arxiv_id(candidate.arxiv_id or oa_hit.arxiv_id),
+                        matched_title=oa_hit.title,
+                        similarity=1.0,
+                        detail=f"OpenAlex DOI resolved to '{oa_hit.title}'",
+                    )
                 sim = title_similarity(candidate.title, oa_hit.title)
                 if sim >= TITLE_MATCH_THRESHOLD:
                     return VerificationResult(
@@ -128,7 +202,6 @@ class PaperVerifier:
                 )
 
         # 3) arXiv ID verification (uses batched prefetch map if supplied)
-        arxiv_id = normalize_arxiv_id(candidate.arxiv_id)
         if arxiv_id:
             ax_hit: PaperCandidate | None = None
             if arxiv_prefetched is not None:
@@ -140,6 +213,16 @@ class PaperVerifier:
                 except NetworkInterruptedError:
                     ax_hit = None
             if ax_hit and ax_hit.title:
+                if not candidate.title.strip():
+                    return VerificationResult(
+                        status="verified_arxiv",
+                        source="arxiv",
+                        canonical_doi=ax_hit.doi or doi,
+                        canonical_arxiv_id=ax_hit.arxiv_id,
+                        matched_title=ax_hit.title,
+                        similarity=1.0,
+                        detail=f"arXiv ID resolved to '{ax_hit.title}'",
+                    )
                 sim = title_similarity(candidate.title, ax_hit.title)
                 if sim >= TITLE_MATCH_THRESHOLD:
                     return VerificationResult(

@@ -85,9 +85,25 @@ def _add_rect(
 
 def _default_kpis(bundle: WeeklyEvidenceBundle, lang: str) -> list[KPICard]:
     zh = lang == "zh"
+    second_kpi = (
+        KPICard(
+            label="代码提交" if zh else "Git Commits",
+            value=str(bundle.kpis.get("code_commits", len(bundle.code_changes))),
+        )
+        if bundle.code_changes and bundle.kpis.get("verified_claims", 0) == 0
+        else KPICard(
+            label="原文核验论据" if zh else "Grounded Claims",
+            value=str(bundle.kpis.get("verified_claims", 0)),
+        )
+    )
+    paper_label = (
+        ("本地文献" if zh else "Local Papers")
+        if (bundle.kpis.get("verified_papers", 0) == 0 and bundle.papers)
+        else ("已验真文献" if zh else "Verified Papers")
+    )
     return [
-        KPICard(label="已验真文献" if zh else "Verified Papers", value=str(bundle.kpis.get("verified_papers", 0))),
-        KPICard(label="原文核验论据" if zh else "Grounded Claims", value=str(bundle.kpis.get("verified_claims", 0))),
+        KPICard(label=paper_label, value=str(len(bundle.papers))),
+        second_kpi,
         KPICard(
             label="完成/总实验" if zh else "Experiments",
             value=f"{bundle.kpis.get('experiments_completed', 0)}/{bundle.kpis.get('experiments_total', 0)}",
@@ -221,20 +237,20 @@ def _add_contained_picture(
     slide.shapes.add_picture(str(image_path), Inches(x), Inches(y), Inches(disp_w), Inches(disp_h))
 
 
-def _resolve_footnotes(paper_ids: list[str], bundle: WeeklyEvidenceBundle, repo: Repository) -> str:
+def _resolve_footnotes(
+    paper_ids: list[str], bundle: WeeklyEvidenceBundle, repo: Repository | None
+) -> str:
     pmap = bundle.paper_map()
     parts: list[str] = []
     for pid in paper_ids[:3]:
         if pid in pmap:
-            parts.append(pmap[pid].citation_footnote())
-        else:
+            parts.append(pmap[pid].citation_footnote(style=bundle.cite_style))
+        elif repo is not None:
             row = repo.get_paper(pid)
             if row and row["verification_status"] in {"verified_doi", "verified_arxiv"}:
-                authors = row.get("authors") or ["Unknown"]
-                first = authors[0].split()[-1] + (" et al." if len(authors) > 1 else "")
-                yr = row.get("year") or "n.d."
-                ident = f"DOI: {row['doi']}" if row.get("doi") else f"arXiv:{row.get('arxiv_id')}"
-                parts.append(f"[{pid}] {first} ({yr}) | {ident}")
+                from labclaw.literature.models import format_citation
+
+                parts.append(format_citation(row, style=bundle.cite_style))
     return "   •   ".join(parts)
 
 
@@ -246,7 +262,7 @@ def _add_chrome(
     total_slides: int,
     font_name: str,
     bundle: WeeklyEvidenceBundle,
-    repo: Repository,
+    repo: Repository | None,
     accent: RGBColor = C_NAVY,
 ) -> None:
     _set_bg(slide, C_CANVAS)
@@ -390,7 +406,7 @@ def _render_table(
 def render_deck_to_pptx(
     deck: DeckSpec,
     bundle: WeeklyEvidenceBundle,
-    repo: Repository,
+    repo: Repository | None,
     output_path: Path,
     *,
     template_path: Path | None = None,

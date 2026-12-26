@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import httpx
 
 from labclaw.config import LiteratureConfig, WorkspacePaths
 from labclaw.db import Repository
 from labclaw.literature import (
+    ArxivClient,
     LiteratureService,
+    OpenAlexClient,
+    PaperVerifier,
     audit_text_citations,
+    format_citation,
     parse_arxiv_html_to_markdown,
+    verify_external_file,
 )
 
 SAMPLE_ARXIV_XML = """<?xml version="1.0" encoding="UTF-8"?>
@@ -414,3 +421,131 @@ def test_relevance_filter_drops_offtopic_arxiv_noise_on_non_cs_query(
     assert arxiv_called["count"] == before
     assert len(saved_oa) == 1
     svc.close()
+
+
+def test_retraction_guard_citation_styles_and_external_file_verify(
+    repo: Repository, workspace: WorkspacePaths, tmp_path: Path
+) -> None:
+    def openalex_handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "search=" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "https://openalex.org/W_RET",
+                            "display_name": "Retracted KV Compression Claim",
+                            "publication_year": 2024,
+                            "doi": "https://doi.org/10.5555/retracted.oa.1",
+                            "is_retracted": True,
+                            "authorships": [{"author": {"display_name": "Bad Author"}}],
+                        },
+                        {
+                            "id": "https://openalex.org/W_OK",
+                            "display_name": "Valid KV Compression Benchmark",
+                            "publication_year": 2024,
+                            "doi": "https://doi.org/10.5555/valid.kv.1",
+                            "is_retracted": False,
+                            "authorships": [
+                                {"author": {"display_name": "Alice Smith"}},
+                                {"author": {"display_name": "Bob Jones"}},
+                                {"author": {"display_name": "Carol Wu"}},
+                                {"author": {"display_name": "Dan Li"}},
+                            ],
+                        },
+                    ]
+                },
+            )
+        if "10.5555/valid.kv.1" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "display_name": "Valid KV Compression Benchmark",
+                    "publication_year": 2024,
+                    "doi": "https://doi.org/10.5555/valid.kv.1",
+                    "is_retracted": False,
+                },
+            )
+        return httpx.Response(404)
+
+    def crossref_handler(request: httpx.Request) -> httpx.Response:
+        if "10.5555/valid.kv.1" in request.url.path:
+            return httpx.Response(
+                200,
+                json={"message": {"title": ["Valid KV Compression Benchmark"]}},
+            )
+        if "10.5555/retracted.cr.2" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "title": ["Crossref Retracted Paper"],
+                        "update-to": [{"type": "retraction", "label": "Retraction Notice"}],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    # 1) OpenAlex is_retracted=True blocks paper from verified BibTeX
+    svc = LiteratureService(
+        repo=repo,
+        paths=workspace,
+        config=LiteratureConfig(),
+        openalex_transport=httpx.MockTransport(openalex_handler),
+        arxiv_transport=httpx.MockTransport(lambda req: httpx.Response(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")),
+        crossref_transport=httpx.MockTransport(crossref_handler),
+    )
+    saved = svc.search_and_verify("KV compression", sources="openalex")
+    statuses = {p["doi"]: p["verification_status"] for p in saved}
+    assert statuses["10.5555/retracted.oa.1"] == "retracted"
+    assert statuses["10.5555/valid.kv.1"] == "verified_doi"
+    bib_text = workspace.bibtex_path.read_text(encoding="utf-8")
+    assert "Valid KV Compression Benchmark" in bib_text
+    assert "Retracted KV Compression Claim" not in bib_text
+    svc.close()
+
+    # 2) Deterministic GB/T 7714-2015 and APA 7th formatting
+    valid_rec = [p for p in saved if p["doi"] == "10.5555/valid.kv.1"][0]
+    gb = format_citation(valid_rec, style="gbt7714")
+    apa = format_citation(valid_rec, style="apa7")
+    assert "et al." in gb and "DOI:10.5555/valid.kv.1" in gb
+    assert "Smith, A." in apa and "https://doi.org/10.5555/valid.kv.1" in apa
+
+    # 3) External .bib verification catches valid, Crossref-retracted, and fabricated DOIs
+    bib_file = tmp_path / "draft.bib"
+    bib_file.write_text(
+        """@article{good2024,
+  title = {Valid KV Compression Benchmark},
+  author = {Alice Smith},
+  year = {2024},
+  doi = {10.5555/valid.kv.1}
+}
+@article{retracted2024,
+  title = {Crossref Retracted Paper},
+  author = {Someone},
+  year = {2024},
+  doi = {10.5555/retracted.cr.2}
+}
+@article{fake2025,
+  title = {Completely Hallucinated Paper},
+  author = {Nobody},
+  year = {2025},
+  doi = {10.9999/does.not.exist}
+}
+""",
+        encoding="utf-8",
+    )
+    oa = OpenAlexClient(retry_delay=0.0, transport=httpx.MockTransport(openalex_handler))
+    ax = ArxivClient(retry_delay=0.0, transport=httpx.MockTransport(lambda req: httpx.Response(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")))
+    verifier = PaperVerifier(openalex=oa, arxiv=ax, crossref_transport=httpx.MockTransport(crossref_handler))
+    report = verify_external_file(bib_file, verifier=verifier, verify_online=True)
+    verifier.close()
+    oa.close()
+    ax.close()
+
+    assert report["total"] == 3
+    assert report["verified"] == 1
+    assert report["retracted"] == 1
+    assert report["unverified"] == 1
+    assert report["ok"] is False

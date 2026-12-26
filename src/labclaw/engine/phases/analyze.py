@@ -8,6 +8,7 @@ from typing import Any
 from labclaw.config import ProjectConfig, WorkspacePaths
 from labclaw.db.repository import Repository
 from labclaw.engine.agent_loop import ResumableAgentLoop
+from labclaw.engine.metric_guard import audit_experiment_metrics
 from labclaw.engine.state_machine import PhaseHandler
 from labclaw.engine.tools import ToolRegistry
 from labclaw.literature.citation_guard import audit_text_citations
@@ -103,6 +104,28 @@ def build_analyze_phase(
             )
             report_md = audit.annotated_text
 
+        exps = repo.list_experiments(run_id=run_id)
+        verified_claims = repo.list_citation_claims(verified_only=True)[:40]
+        ref_texts = [
+            f"{c.get('claim_text', '')} {c.get('evidence_snippet', '')}" for c in verified_claims
+        ]
+        metric_audit = audit_experiment_metrics(
+            report_md, exps, allowed_reference_texts=ref_texts
+        )
+        if not metric_audit.ok:
+            repo.add_failure(
+                run_id=run_id,
+                category="metric_mismatch",
+                summary="Ungrounded experimental metric value flagged during analyze phase.",
+                root_cause="; ".join(metric_audit.violations),
+                lesson_learned="Report only exact numeric values observed in completed experiment metrics.json.",
+            )
+            warn_lines = "\n".join(f"- {v}" for v in metric_audit.violations)
+            report_md = (
+                f"{report_md.rstrip()}\n\n---\n\n"
+                f"## Automated Metric Grounding Warnings\n\n{warn_lines}\n"
+            )
+
         report_path = paths.reports_dir / f"run_{run_id}.md"
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(report_md, encoding="utf-8")
@@ -116,7 +139,8 @@ def build_analyze_phase(
         return {
             "report_path": str(report_path),
             "citation_ok": audit.ok,
-            "violations": audit.violations,
+            "metric_ok": metric_audit.ok,
+            "violations": [*audit.violations, *metric_audit.violations],
         }
 
     return _handle

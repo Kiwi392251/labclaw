@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from labclaw.config import ProjectConfig, WorkspacePaths
 from labclaw.db.repository import Repository
+from labclaw.literature.models import CiteStyle, format_citation
 
 SUPPORTED_PPTX_IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 
@@ -28,14 +29,35 @@ class PaperEvidence(BaseModel):
     note_summary: str = ""
     key_findings: list[str] = Field(default_factory=list)
     verified_claims: list[dict[str, str]] = Field(default_factory=list)
+    source_file: str = ""
 
-    def citation_footnote(self) -> str:
-        first_author = self.authors[0].split()[-1] if self.authors else "Unknown"
-        if len(self.authors) > 1:
-            first_author += " et al."
-        yr = str(self.year) if self.year else "n.d."
-        ident = f"DOI: {self.doi}" if self.doi else f"arXiv:{self.arxiv_id}"
-        return f"[{self.paper_id}] {first_author} ({yr}) | {ident}"
+    def citation_footnote(self, style: Literal["apa7", "gbt7714", "ieee"] = "ieee") -> str:
+        raw = {
+            "paper_id": self.paper_id,
+            "title": self.title,
+            "authors": self.authors,
+            "year": self.year,
+            "venue": self.venue,
+            "doi": self.doi,
+            "arxiv_id": self.arxiv_id,
+        }
+        cite_style: CiteStyle = style
+        formatted = format_citation(raw, style=cite_style)
+        if self.verification_status == "retracted":
+            return f"[RETRACTED] {formatted}"
+        if self.verification_status == "local_unverified":
+            return f"[LOCAL] {formatted}"
+        return formatted
+
+
+class CodeChangeEvidence(BaseModel):
+    commit_hash: str
+    date: str = ""
+    author: str = ""
+    message: str
+    files_changed: list[str] = Field(default_factory=list)
+    insertions: int = 0
+    deletions: int = 0
 
 
 class ExperimentEvidence(BaseModel):
@@ -48,6 +70,8 @@ class ExperimentEvidence(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     summary: str = ""
     started_at: str = ""
+    source_file: str = ""
+    git_commit: str = ""
 
 
 class FigureEvidence(BaseModel):
@@ -57,6 +81,7 @@ class FigureEvidence(BaseModel):
     abs_path: str
     caption: str = ""
     created_at: str = ""
+    git_commit: str = ""
 
 
 class FailureEvidence(BaseModel):
@@ -66,11 +91,12 @@ class FailureEvidence(BaseModel):
     summary: str
     root_cause: str = ""
     lesson_learned: str = ""
+    source_file: str = ""
     created_at: str = ""
 
 
 class WeeklyEvidenceBundle(BaseModel):
-    """Grounded snapshot of the past N days of research activity from SQLite."""
+    """Grounded snapshot of the past N days of research activity from SQLite and/or a project directory."""
 
     project_name: str
     author: str = ""
@@ -79,7 +105,11 @@ class WeeklyEvidenceBundle(BaseModel):
     since_iso: str
     until_iso: str
     date_range_label: str
+    source_root: str = ""
+    cite_style: Literal["apa7", "gbt7714", "ieee"] = "ieee"
     papers: list[PaperEvidence] = Field(default_factory=list)
+    retracted_papers: list[PaperEvidence] = Field(default_factory=list)
+    code_changes: list[CodeChangeEvidence] = Field(default_factory=list)
     experiments: list[ExperimentEvidence] = Field(default_factory=list)
     figures: list[FigureEvidence] = Field(default_factory=list)
     failures: list[FailureEvidence] = Field(default_factory=list)

@@ -4,19 +4,26 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 from labclaw.db.repository import Repository
 from labclaw.literature.models import (
     VERIFIED_STATUSES,
     CitationAuditResult,
+    PaperCandidate,
     build_bibtex,
     normalize_arxiv_id,
     normalize_doi,
 )
+from labclaw.literature.verifier import PaperVerifier
 
 _CITE_KEY_RE = re.compile(r"\[@([A-Za-z0-9_.-]+)\]")
-_RAW_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\],;)\"']+)", re.IGNORECASE)
-_RAW_ARXIV_RE = re.compile(r"\barXiv:(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.IGNORECASE)
+_RAW_DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\],;)\"'<>]+)", re.IGNORECASE)
+_RAW_ARXIV_RE = re.compile(
+    r"(?:\barXiv:|https?://arxiv\.org/(?:abs|pdf|html)/)(\d{4}\.\d{4,5}(?:v\d+)?)\b",
+    re.IGNORECASE,
+)
+_BIB_ENTRY_HEAD_RE = re.compile(r"@([A-Za-z]+)\s*\{\s*([^,\s]+)\s*,")
 _NUM_TOKEN_RE = re.compile(r"\d+(?:\.\d+)?%?")
 _WS_PUNCT_RE = re.compile(r"[^a-z0-9.%]+")
 
@@ -196,3 +203,202 @@ def export_literature_digest(repo: Repository, digest_path: Path) -> None:
 
     digest_path.parent.mkdir(parents=True, exist_ok=True)
     digest_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _extract_bib_fields(body: str) -> dict[str, str]:
+    """Parse `key = {value}` or `key = \"value\"` pairs with nested brace support."""
+    fields: dict[str, str] = {}
+    idx = 0
+    n = len(body)
+    while idx < n:
+        while idx < n and body[idx] in " \t\r\n,":
+            idx += 1
+        if idx >= n:
+            break
+        k_start = idx
+        while idx < n and (body[idx].isalnum() or body[idx] in "_-"):
+            idx += 1
+        key = body[k_start:idx].strip().lower()
+        while idx < n and body[idx] in " \t\r\n":
+            idx += 1
+        if not key or idx >= n or body[idx] != "=":
+            while idx < n and body[idx] not in ",\n":
+                idx += 1
+            continue
+        idx += 1  # skip '='
+        while idx < n and body[idx] in " \t\r\n":
+            idx += 1
+        if idx >= n:
+            break
+        if body[idx] == "{":
+            depth = 1
+            idx += 1
+            v_start = idx
+            while idx < n and depth > 0:
+                if body[idx] == "{":
+                    depth += 1
+                elif body[idx] == "}":
+                    depth -= 1
+                idx += 1
+            val = body[v_start : max(v_start, idx - 1)]
+        elif body[idx] == '"':
+            idx += 1
+            v_start = idx
+            while idx < n and body[idx] != '"':
+                if body[idx] == "\\" and idx + 1 < n:
+                    idx += 2
+                else:
+                    idx += 1
+            val = body[v_start:idx]
+            if idx < n and body[idx] == '"':
+                idx += 1
+        else:
+            v_start = idx
+            while idx < n and body[idx] not in ",\r\n}":
+                idx += 1
+            val = body[v_start:idx]
+        cleaned = re.sub(r"\s+", " ", val.replace("{", "").replace("}", "")).strip()
+        if cleaned:
+            fields[key] = cleaned
+    return fields
+
+
+def parse_bibtex_entries(text: str) -> list[dict[str, Any]]:
+    """Parse BibTeX entries into normalized dicts without external parser dependencies."""
+    entries: list[dict[str, Any]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = _BIB_ENTRY_HEAD_RE.search(text, pos)
+        if not m:
+            break
+        entry_type = m.group(1).lower()
+        cite_key = m.group(2).strip()
+        if entry_type in {"comment", "preamble", "string"}:
+            pos = m.end()
+            continue
+        brace_open = text.find("{", m.start())
+        depth = 1
+        i = brace_open + 1
+        while i < n and depth > 0:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        body = text[m.end() : max(m.end(), i - 1)]
+        pos = i
+        fields = _extract_bib_fields(body)
+        authors_raw = fields.get("author", "")
+        authors = [a.strip() for a in re.split(r"\s+and\s+", authors_raw) if a.strip()]
+        year_m = re.search(r"\b(19|20)\d{2}\b", fields.get("year", ""))
+        year = int(year_m.group(0)) if year_m else None
+        arxiv_raw = fields.get("eprint") or fields.get("arxiv") or ""
+        if not arxiv_raw and "arxiv.org" in fields.get("url", "").lower():
+            arxiv_raw = fields["url"]
+        entries.append(
+            {
+                "paper_id": cite_key,
+                "entry_type": entry_type,
+                "title": fields.get("title", ""),
+                "authors": authors,
+                "year": year,
+                "venue": fields.get("journal") or fields.get("booktitle") or fields.get("publisher"),
+                "doi": normalize_doi(fields.get("doi")),
+                "arxiv_id": normalize_arxiv_id(arxiv_raw),
+                "abstract": fields.get("abstract"),
+            }
+        )
+    return entries
+
+
+def verify_external_file(
+    path: Path,
+    *,
+    verifier: PaperVerifier,
+    verify_online: bool = True,
+) -> dict[str, Any]:
+    """Audit citations (DOIs, arXiv IDs, BibTeX entries) in an external .bib/.tex/.md/.txt file."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    suffix = path.suffix.lower()
+
+    candidates: list[tuple[str, PaperCandidate]] = []
+    if suffix == ".bib":
+        for entry in parse_bibtex_entries(text):
+            candidates.append(
+                (
+                    str(entry["paper_id"]),
+                    PaperCandidate(
+                        title=str(entry.get("title") or ""),
+                        authors=list(entry.get("authors") or []),
+                        year=entry.get("year"),
+                        venue=entry.get("venue"),
+                        doi=entry.get("doi"),
+                        arxiv_id=entry.get("arxiv_id"),
+                    ),
+                )
+            )
+    else:
+        seen_ids: set[str] = set()
+        for raw_doi in dict.fromkeys(_RAW_DOI_RE.findall(text)):
+            norm = normalize_doi(raw_doi)
+            if norm and f"doi:{norm}" not in seen_ids:
+                seen_ids.add(f"doi:{norm}")
+                candidates.append((f"doi:{norm}", PaperCandidate(title="", doi=norm)))
+        for raw_ax in dict.fromkeys(_RAW_ARXIV_RE.findall(text)):
+            norm_ax = normalize_arxiv_id(raw_ax)
+            if norm_ax and f"arxiv:{norm_ax}" not in seen_ids:
+                seen_ids.add(f"arxiv:{norm_ax}")
+                candidates.append((f"arXiv:{norm_ax}", PaperCandidate(title="", arxiv_id=norm_ax)))
+
+    items: list[dict[str, Any]] = []
+    counts = {"verified": 0, "retracted": 0, "mismatch": 0, "unverified": 0}
+    for ref_label, cand in candidates:
+        if not verify_online:
+            status = "local_unverified"
+            counts["unverified"] += 1
+            items.append(
+                {
+                    "ref": ref_label,
+                    "title": cand.title,
+                    "doi": cand.doi,
+                    "arxiv_id": cand.arxiv_id,
+                    "status": status,
+                    "matched_title": None,
+                    "detail": "Offline mode: live registry verification skipped.",
+                }
+            )
+            continue
+
+        ver = verifier.verify(cand)
+        if ver.status in VERIFIED_STATUSES:
+            counts["verified"] += 1
+        elif ver.status == "retracted":
+            counts["retracted"] += 1
+        elif ver.status == "mismatch":
+            counts["mismatch"] += 1
+        else:
+            counts["unverified"] += 1
+        items.append(
+            {
+                "ref": ref_label,
+                "title": cand.title or ver.matched_title or "",
+                "doi": ver.canonical_doi or cand.doi,
+                "arxiv_id": ver.canonical_arxiv_id or cand.arxiv_id,
+                "status": ver.status,
+                "source": ver.source,
+                "matched_title": ver.matched_title,
+                "similarity": round(ver.similarity, 3),
+                "is_retracted": ver.is_retracted,
+                "detail": ver.detail,
+            }
+        )
+
+    ok = counts["retracted"] == 0 and counts["mismatch"] == 0 and counts["unverified"] == 0
+    return {
+        "file": str(path),
+        "total": len(items),
+        "ok": ok,
+        **counts,
+        "items": items,
+    }

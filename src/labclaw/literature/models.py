@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 VERIFIED_STATUSES = {"verified_doi", "verified_arxiv"}
+CiteStyle = Literal["apa7", "gbt7714", "ieee", "bibtex"]
 _DOI_PREFIX_RE = re.compile(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE)
 _ARXIV_PREFIX_RE = re.compile(
     r"^(?:https?://arxiv\.org/(?:abs|pdf|html)/|arxiv:\s*)", re.IGNORECASE
@@ -29,18 +30,28 @@ class PaperCandidate(BaseModel):
     pdf_url: str | None = None
     html_url: str | None = None
     citation_count: int | None = None
+    is_retracted: bool = False
+    retraction_detail: str | None = None
     source: Literal["openalex", "arxiv", "both"] = "openalex"
 
 
 class VerificationResult(BaseModel):
     """Outcome of live Crossref / OpenAlex / arXiv identity verification."""
 
-    status: Literal["verified_doi", "verified_arxiv", "unverified", "mismatch", "rejected"]
+    status: Literal[
+        "verified_doi",
+        "verified_arxiv",
+        "unverified",
+        "mismatch",
+        "retracted",
+        "rejected",
+    ]
     source: str | None = None
     canonical_doi: str | None = None
     canonical_arxiv_id: str | None = None
     matched_title: str | None = None
     similarity: float = 0.0
+    is_retracted: bool = False
     detail: str = ""
 
 
@@ -123,3 +134,77 @@ def build_bibtex(paper: dict) -> str:
         lines.append("  archivePrefix = {arXiv},")
     lines.append("}")
     return "\n".join(lines)
+
+
+def _has_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _format_apa_author(name: str) -> str:
+    cleaned = name.strip()
+    if not cleaned:
+        return "Unknown"
+    if _has_cjk(cleaned) or "," in cleaned:
+        return cleaned
+    parts = cleaned.split()
+    if len(parts) == 1:
+        return parts[0]
+    surname = parts[-1]
+    initials = " ".join(f"{p[0].upper()}." for p in parts[:-1] if p)
+    return f"{surname}, {initials}" if initials else surname
+
+
+def format_citation(paper: dict[str, Any], style: CiteStyle = "apa7") -> str:
+    """Deterministically format a paper record into GB/T 7714-2015, APA 7th, IEEE, or BibTeX."""
+    if style == "bibtex":
+        return str(paper.get("bibtex") or build_bibtex(paper))
+
+    authors = [str(a).strip() for a in (paper.get("authors") or []) if str(a).strip()]
+    title = str(paper.get("title") or "Untitled").strip().rstrip(".")
+    year = str(paper.get("year") or "n.d.")
+    venue = str(paper.get("venue") or "").strip()
+    raw_doi = str(paper.get("doi") or "").strip()
+    doi = _DOI_PREFIX_RE.sub("", raw_doi).strip().rstrip(".,;)") if raw_doi else None
+    if doi and not doi.startswith("10."):
+        doi = None
+    arxiv_id = normalize_arxiv_id(paper.get("arxiv_id"))
+
+    if style == "gbt7714":
+        is_zh = _has_cjk(title) or any(_has_cjk(a) for a in authors[:3])
+        if not authors:
+            author_str = "佚名" if is_zh else "Anonymous"
+        elif len(authors) <= 3:
+            author_str = ", ".join(authors)
+        else:
+            suffix = ", 等" if is_zh else ", et al"
+            author_str = ", ".join(authors[:3]) + suffix
+        doc_type = "[J]" if venue and "arxiv" not in venue.lower() else "[EB/OL]"
+        venue_part = f". {venue}, {year}" if venue else f". arXiv:{arxiv_id}, {year}" if arxiv_id else f". {year}"
+        ident = f". DOI:{doi}" if doi else (f". https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "")
+        return f"{author_str}. {title}{doc_type}{venue_part}{ident}."
+
+    if style == "apa7":
+        if not authors:
+            author_str = "Unknown."
+        elif len(authors) == 1:
+            author_str = f"{_format_apa_author(authors[0])}."
+        elif len(authors) <= 5:
+            formatted = [_format_apa_author(a) for a in authors]
+            author_str = ", ".join(formatted[:-1]) + f", & {formatted[-1]}"
+        else:
+            author_str = f"{_format_apa_author(authors[0])}, et al."
+        venue_str = f" {venue}." if venue else (f" arXiv preprint arXiv:{arxiv_id}." if arxiv_id else "")
+        ident = f" https://doi.org/{doi}" if doi else (f" https://arxiv.org/abs/{arxiv_id}" if arxiv_id else "")
+        return f"{author_str} ({year}). {title}.{venue_str}{ident}".strip()
+
+    # Compact IEEE-style academic line (default for slide footnotes)
+    if not authors:
+        first_author = "Unknown"
+    else:
+        first = authors[0]
+        short = first if _has_cjk(first) else first.split()[-1]
+        first_author = f"{short} et al." if len(authors) > 1 else short
+    pid = paper.get("paper_id") or ""
+    prefix = f"[{pid}] " if pid else ""
+    ident = f"DOI: {doi}" if doi else (f"arXiv:{arxiv_id}" if arxiv_id else "local")
+    return f"{prefix}{first_author} ({year}) | {ident}"

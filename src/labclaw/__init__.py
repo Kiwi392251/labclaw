@@ -1,4 +1,4 @@
-"""labclaw: Lightweight, open-source, BYOK AI research agent CLI."""
+"""labclaw: Evidence-first academic group-meeting PPTX engine & BYOK research agent CLI."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = ["__version__"]

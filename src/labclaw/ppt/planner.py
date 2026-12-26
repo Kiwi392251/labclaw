@@ -7,7 +7,9 @@ import re
 from typing import Literal
 
 from labclaw.db.repository import Repository
+from labclaw.engine.metric_guard import audit_experiment_metrics
 from labclaw.literature.citation_guard import audit_text_citations
+from labclaw.literature.models import VERIFIED_STATUSES
 from labclaw.llm.base import LLMClient
 from labclaw.llm.budget import BudgetGuard
 from labclaw.llm.types import Message
@@ -41,14 +43,38 @@ def build_deterministic_deck_spec(
     slides: list[SlideSpec] = []
 
     # 1. Cover slide
+    has_code = bool(bundle.code_changes)
+    second_kpi = (
+        KPICard(
+            label="代码提交" if zh else "Git Commits",
+            value=str(bundle.kpis.get("code_commits", len(bundle.code_changes))),
+        )
+        if has_code and bundle.kpis.get("verified_claims", 0) == 0
+        else KPICard(
+            label="原文核验论据" if zh else "Grounded Claims",
+            value=str(bundle.kpis.get("verified_claims", 0)),
+        )
+    )
+    verified_n_total = sum(1 for p in bundle.papers if p.verification_status in VERIFIED_STATUSES)
+    paper_kpi_label = (
+        ("本地文献" if zh else "Local Papers")
+        if (verified_n_total == 0 and bundle.papers)
+        else ("已验真文献" if zh else "Verified Papers")
+    )
     kpis = [
-        KPICard(label="已验真文献" if zh else "Verified Papers", value=str(bundle.kpis.get("verified_papers", 0))),
-        KPICard(label="原文核验论据" if zh else "Grounded Claims", value=str(bundle.kpis.get("verified_claims", 0))),
+        KPICard(label=paper_kpi_label, value=str(len(bundle.papers))),
+        second_kpi,
         KPICard(
             label="完成/总实验" if zh else "Experiments",
             value=f"{bundle.kpis.get('experiments_completed', 0)}/{bundle.kpis.get('experiments_total', 0)}",
         ),
         KPICard(label="失败复盘" if zh else "Failures Logged", value=str(bundle.kpis.get("failures", 0))),
+    ]
+    cover_notes = [
+        f"[Provenance] Window: {bundle.date_range_label}",
+        f"Source root: {bundle.source_root or 'SQLite workspace'}",
+        f"Papers={len(bundle.papers)} (retracted blocked={len(bundle.retracted_papers)}) | "
+        f"Commits={len(bundle.code_changes)} | Experiments={len(bundle.experiments)} | Failures={len(bundle.failures)}",
     ]
     slides.append(
         SlideSpec(
@@ -56,40 +82,59 @@ def build_deterministic_deck_spec(
             title=bundle.project_name,
             subtitle=("学术组会周报" if zh else "Weekly Research Group Meeting") + f" · {bundle.date_range_label}",
             kpis=kpis,
-            speaker_notes=(
-                f"Weekly summary covering {bundle.date_range_label}. "
-                f"All citations are verified against Crossref/OpenAlex/arXiv."
-            ),
+            speaker_notes="\n".join(cover_notes),
         )
     )
 
     # 2. Weekly overview slide
     overview_bullets: list[str] = []
     if bundle.papers:
+        verified_n = sum(1 for p in bundle.papers if p.verification_status in VERIFIED_STATUSES)
+        if verified_n > 0:
+            overview_bullets.append(
+                f"文献调研：累计核验 {verified_n} 篇高相关论文，沉淀 {bundle.kpis.get('verified_claims', 0)} 条原文可溯源论据。"
+                if zh
+                else f"Literature: Verified {verified_n} papers with {bundle.kpis.get('verified_claims', 0)} snippet-grounded claims."
+            )
+        else:
+            overview_bullets.append(
+                f"本地文献：扫描整理 {len(bundle.papers)} 篇本地文献记录（离线模式，未联网验真）。"
+                if zh
+                else f"Local Literature: Indexed {len(bundle.papers)} local bibliography entries (offline mode)."
+            )
+    if bundle.retracted_papers:
         overview_bullets.append(
-            f"文献调研：累计核验 {len(bundle.papers)} 篇高相关论文，沉淀 {bundle.kpis.get('verified_claims', 0)} 条原文可溯源论据。"
+            f"撤稿拦截：自动识别并屏蔽 {len(bundle.retracted_papers)} 篇已撤稿论文，防止误引。"
             if zh
-            else f"Literature: Verified {len(bundle.papers)} papers with {bundle.kpis.get('verified_claims', 0)} snippet-grounded claims."
+            else f"Retraction Guard: Blocked {len(bundle.retracted_papers)} retracted paper(s) from citations."
+        )
+    if bundle.code_changes:
+        total_ins = sum(c.insertions for c in bundle.code_changes)
+        total_del = sum(c.deletions for c in bundle.code_changes)
+        overview_bullets.append(
+            f"代码迭代：近 {bundle.days} 天共 {len(bundle.code_changes)} 次 Git 提交（+{total_ins}/-{total_del} 行）。"
+            if zh
+            else f"Code Progress: {len(bundle.code_changes)} Git commits (+{total_ins}/-{total_del} lines) over the past {bundle.days} days."
         )
     if bundle.experiments:
         completed = bundle.kpis.get("experiments_completed", 0)
         overview_bullets.append(
-            f"实验推进：共执行 {len(bundle.experiments)} 次实验（成功 {completed} 次），自动归档 {len(bundle.figures)} 张实验图表。"
+            f"实验推进：共汇总 {len(bundle.experiments)} 次实验（成功 {completed} 次），自动归档 {len(bundle.figures)} 张真实图表。"
             if zh
-            else f"Experiments: Executed {len(bundle.experiments)} runs ({completed} completed) with {len(bundle.figures)} archived figures."
+            else f"Experiments: Collected {len(bundle.experiments)} runs ({completed} completed) with {len(bundle.figures)} real figures."
         )
     if bundle.failures:
         cats = ", ".join(sorted({f.category for f in bundle.failures}))
         overview_bullets.append(
-            f"踩坑复盘：记录 {len(bundle.failures)} 条失败案例（涉及 {cats}），均已沉淀根因与规避策略。"
+            f"踩坑复盘：记录 {len(bundle.failures)} 条失败/风险案例（涉及 {cats}），均已沉淀根因与定位日志。"
             if zh
-            else f"Failures: Documented {len(bundle.failures)} failures ({cats}) with root causes and lessons."
+            else f"Failures: Documented {len(bundle.failures)} failure/risk records ({cats}) with root causes and source logs."
         )
     if not overview_bullets:
         overview_bullets.append(
-            "本周暂无新入库记录，请先运行 `labclaw lit` 或 `labclaw run` 沉淀课题数据。"
+            "本周暂无新入库记录，请先运行 `labclaw weekly <项目目录>`、`labclaw lit` 或 `labclaw run`。"
             if zh
-            else "No records captured in this window yet. Run `labclaw lit` or `labclaw run` first."
+            else "No records captured in this window yet. Run `labclaw weekly <dir>`, `labclaw lit`, or `labclaw run` first."
         )
 
     slides.append(
@@ -98,12 +143,56 @@ def build_deterministic_deck_spec(
             section="01 · OVERVIEW" if not zh else "01 · 本周总览",
             title="本周研究进展概览" if zh else "Weekly Progress Overview",
             subtitle=bundle.date_range_label,
-            bullets=overview_bullets,
+            bullets=overview_bullets[:5],
             kpis=kpis,
             paper_ids=[p.paper_id for p in bundle.papers[:3]],
-            speaker_notes="High-level recap of literature, experiments, and failures recorded in SQLite.",
+            speaker_notes=(
+                "[Provenance] High-level recap grounded in real project artifacts and/or SQLite ledger.\n"
+                f"Date range: {bundle.date_range_label}"
+            ),
         )
     )
+
+    # 2b. Git code & hyperparameter changes slide (when scanning a git repo!)
+    if bundle.code_changes:
+        git_headers = (
+            ["Commit", "日期", "提交说明", "主要改动文件 (+ / -)"]
+            if zh
+            else ["Commit", "Date", "Commit Message", "Files Changed (+ / -)"]
+        )
+        git_rows: list[list[str]] = []
+        git_notes = ["[Provenance] Git commit history (read-only scan):"]
+        for c in bundle.code_changes[:6]:
+            file_preview = ", ".join(c.files_changed[:2])
+            if len(c.files_changed) > 2:
+                file_preview += f" (+{len(c.files_changed) - 2})"
+            delta = f"+{c.insertions}/-{c.deletions}"
+            git_rows.append(
+                [
+                    c.commit_hash,
+                    c.date,
+                    c.message[:58],
+                    f"{file_preview} ({delta})" if file_preview else delta,
+                ]
+            )
+            git_notes.append(
+                f"- {c.commit_hash} ({c.date}, {c.author}): {c.message} | files={', '.join(c.files_changed)}"
+            )
+        slides.append(
+            SlideSpec(
+                layout="metrics_table",
+                section="01b · 代码与超参改动" if zh else "01b · CODE & CONFIG DIFF",
+                title="本周代码与实验配置改动" if zh else "Code & Hyperparameter Changes",
+                subtitle=(
+                    f"自动采集自近 {bundle.days} 天 Git 提交记录（共 {len(bundle.code_changes)} 次提交）"
+                    if zh
+                    else f"Automatically extracted from Git history over the past {bundle.days} days"
+                ),
+                table_headers=git_headers,
+                table_rows=git_rows,
+                speaker_notes="\n".join(git_notes),
+            )
+        )
 
     # 3. Literature digest slides (prioritize papers with grounded claims/notes/fulltext, cap at Top-9)
     if bundle.papers:
@@ -135,27 +224,32 @@ def build_deterministic_deck_spec(
             for p in chunk:
                 first = p.authors[0] if p.authors else "Unknown"
                 yr = p.year or "n.d."
-                tier = f"[{p.full_text_source or 'abstract'}]"
+                tier = f"[{p.full_text_source or ('local' if p.verification_status == 'local_unverified' else 'abstract')}]"
+                ident = f"DOI:{p.doi}" if p.doi else (f"arXiv:{p.arxiv_id}" if p.arxiv_id else p.source_file or "local")
                 if p.verified_claims:
                     claim_str = p.verified_claims[0]["claim"]
                     snippet = p.verified_claims[0]["snippet"]
                     bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {claim_str[:120]}")
-                    notes_lines.append(f"[{p.paper_id}] Verified snippet: \"{snippet}\"")
+                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Verified snippet: \"{snippet}\"")
                 elif p.note_summary:
                     bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {p.note_summary[:120]}")
+                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Source={p.source_file or 'SQLite'}")
                 else:
                     bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {p.abstract_excerpt[:115]}")
+                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Status={p.verification_status} File={p.source_file or 'SQLite'}")
 
             suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
+            lit_sub = (
+                ("仅展示通过 DOI/arXiv 实时核验的入库文献" if zh else "Strictly verified via Crossref / OpenAlex / arXiv")
+                if verified_n_total > 0
+                else ("离线模式：展示扫描自本地 .bib / PDF 的文献（联网运行可实时核真）" if zh else "Offline mode: local .bib / PDF entries (run online for live DOI verification)")
+            )
             slides.append(
                 SlideSpec(
                     layout="literature_grid",
                     section="02 · 文献速览与核验论据" if zh else "02 · VERIFIED LITERATURE",
                     title=("核心文献与可溯源结论" if zh else "Key Literature & Grounded Claims") + suffix,
-                    subtitle=(
-                        ("仅展示通过 DOI/arXiv 实时核验的入库文献" if zh else "Strictly verified via Crossref / OpenAlex / arXiv")
-                        + extra_note
-                    ),
+                    subtitle=lit_sub + extra_note,
                     bullets=bullets,
                     paper_ids=[p.paper_id for p in chunk],
                     speaker_notes="\n".join(notes_lines) or "Verified literature notes.",
@@ -181,6 +275,12 @@ def build_deterministic_deck_spec(
         else:
             bullets.append(fig.caption)
 
+        fig_notes = [
+            f"[Provenance] Figure file: {fig.path} ({fig.artifact_id})",
+            f"Git commit: {fig.git_commit or (exp.git_commit if exp else 'n/a')}",
+        ]
+        if exp:
+            fig_notes.append(f"Experiment: {exp.exp_id} ({exp.source_file or exp.execution_target}) | Metrics={exp.metrics}")
         slides.append(
             SlideSpec(
                 layout="experiment_figure",
@@ -190,7 +290,7 @@ def build_deterministic_deck_spec(
                 bullets=bullets[:6],
                 artifact_id=fig.artifact_id,
                 figure_caption=f"Fig. {idx}: {fig.caption}",
-                speaker_notes=f"Artifact: {fig.path} ({fig.artifact_id})",
+                speaker_notes="\n".join(fig_notes),
             )
         )
 
@@ -209,6 +309,7 @@ def build_deterministic_deck_spec(
             else ["Experiment", "Target", "Status", *top_keys]
         )
         rows: list[list[str]] = []
+        metric_notes = ["[Provenance] Observed quantitative metrics sources:"]
         for e in metric_exps[:6]:
             row = [
                 e.title[:34],
@@ -217,6 +318,9 @@ def build_deterministic_deck_spec(
                 *[_fmt_metric_val(e.metrics.get(k, "-")) for k in top_keys],
             ]
             rows.append(row)
+            metric_notes.append(
+                f"- {e.exp_id} ({e.title}): source={e.source_file or 'SQLite'} commit={e.git_commit or 'n/a'} metrics={e.metrics}"
+            )
         slides.append(
             SlideSpec(
                 layout="metrics_table",
@@ -224,7 +328,7 @@ def build_deterministic_deck_spec(
                 title="核心实验定量对比" if zh else "Quantitative Experiment Comparison",
                 table_headers=headers,
                 table_rows=rows,
-                speaker_notes="Aggregated directly from verified experiment metrics.json files.",
+                speaker_notes="\n".join(metric_notes),
             )
         )
 
@@ -241,9 +345,9 @@ def build_deterministic_deck_spec(
             rows = [
                 [
                     f.category,
-                    f.summary[:72],
-                    (f.root_cause or "-")[:72],
-                    (f.lesson_learned or ("待下周排查" if zh else "Investigate next week"))[:72],
+                    f.summary[:108],
+                    (f.root_cause or "-")[:108],
+                    (f.lesson_learned or ("待下周排查" if zh else "Investigate next week"))[:108],
                 ]
                 for f in chunk
             ]
@@ -256,7 +360,10 @@ def build_deterministic_deck_spec(
                     table_headers=headers,
                     table_rows=rows,
                     failure_ids=[f.failure_id for f in chunk],
-                    speaker_notes="\n".join(f"[{f.failure_id}] {f.category}: {f.summary}" for f in chunk),
+                    speaker_notes="\n".join(
+                        f"[Provenance] [{f.failure_id}] ({f.category}) source={f.source_file or 'SQLite'} | {f.root_cause or f.summary}"
+                        for f in chunk
+                    ),
                 )
             )
 
@@ -304,20 +411,38 @@ def build_deterministic_deck_spec(
 def validate_deck_spec(
     spec: DeckSpec,
     bundle: WeeklyEvidenceBundle,
-    repo: Repository,
+    repo: Repository | None = None,
 ) -> tuple[DeckSpec, list[str]]:
-    """Enforce Citation Guard & Asset Guard on any LLM-generated DeckSpec before rendering."""
+    """Enforce Citation Guard, Retraction Guard, Asset Guard, and Metric Grounding on a DeckSpec."""
     warnings: list[str] = []
     valid_figures = bundle.figure_map()
     valid_papers = bundle.paper_map()
+    retracted_ids = {p.paper_id for p in bundle.retracted_papers}
+
+    exp_dicts = [e.model_dump() for e in bundle.experiments]
+    ref_texts: list[str] = []
+    for p in bundle.papers:
+        ref_texts.append(p.abstract_excerpt)
+        ref_texts.append(p.note_summary)
+        for c in p.verified_claims:
+            ref_texts.append(c.get("claim", ""))
+            ref_texts.append(c.get("snippet", ""))
 
     cleaned_slides: list[SlideSpec] = []
     for idx, slide in enumerate(spec.slides, start=1):
-        # 1) Verify every referenced paper_id exists and is verified in SQLite
+        # 1) Verify every referenced paper_id exists and is not retracted
         safe_pids: list[str] = []
         for pid in slide.paper_ids:
-            row = repo.get_paper(pid)
-            if row and row["verification_status"] in {"verified_doi", "verified_arxiv"}:
+            if pid in retracted_ids:
+                warnings.append(f"Slide {idx}: stripped RETRACTED paper_id '{pid}'.")
+                continue
+            if repo is not None:
+                row = repo.get_paper(pid)
+                in_repo = row is not None and row["verification_status"] in VERIFIED_STATUSES
+            else:
+                in_repo = False
+            in_bundle = pid in valid_papers and valid_papers[pid].verification_status != "retracted"
+            if in_repo or in_bundle:
                 if pid not in safe_pids:
                     safe_pids.append(pid)
             else:
@@ -329,29 +454,41 @@ def validate_deck_spec(
             warnings.append(f"Slide {idx}: dropped missing figure artifact_id '{safe_artifact_id}'.")
             safe_artifact_id = None
 
-        # 3) Audit inline citations across bullets AND auto-link mentioned verified paper_ids
-        #    so academic DOI / arXiv footnotes always appear at the bottom of literature slides.
+        # 3) Audit inline citations across bullets AND auto-link mentioned paper_ids
         safe_bullets: list[str] = []
         for b in slide.bullets:
-            audit = audit_text_citations(repo, b)
-            if not audit.ok:
-                warnings.extend(f"Slide {idx}: {v}" for v in audit.violations)
-                safe_bullets.append(audit.annotated_text)
+            if repo is not None:
+                audit = audit_text_citations(repo, b)
+                if not audit.ok:
+                    warnings.extend(f"Slide {idx}: {v}" for v in audit.violations)
+                    safe_bullets.append(audit.annotated_text)
+                else:
+                    safe_bullets.append(b)
+                    for vid in audit.verified_paper_ids:
+                        if vid not in safe_pids and vid not in retracted_ids:
+                            safe_pids.append(vid)
             else:
                 safe_bullets.append(b)
-                for vid in audit.verified_paper_ids:
-                    if vid not in safe_pids:
-                        safe_pids.append(vid)
             for known_pid in valid_papers:
-                if known_pid in b and known_pid not in safe_pids:
+                if known_pid in b and known_pid not in safe_pids and known_pid not in retracted_ids:
                     safe_pids.append(known_pid)
 
-        # Also check table cells for mentioned verified paper_ids
+        # Also check table cells for mentioned paper_ids
         for row_cells in slide.table_rows:
             row_blob = " ".join(str(c) for c in row_cells)
             for known_pid in valid_papers:
-                if known_pid in row_blob and known_pid not in safe_pids:
+                if known_pid in row_blob and known_pid not in safe_pids and known_pid not in retracted_ids:
                     safe_pids.append(known_pid)
+
+        # 4) Run Metric Grounding Gate on slide prose (skip pure literature/failure slides)
+        if slide.layout in {"overview", "experiment_figure", "next_steps"} and safe_bullets:
+            m_audit = audit_experiment_metrics(
+                "\n".join(safe_bullets),
+                exp_dicts,
+                allowed_reference_texts=ref_texts,
+            )
+            if not m_audit.ok:
+                warnings.extend(f"Slide {idx}: {v}" for v in m_audit.violations)
 
         cleaned_slides.append(
             slide.model_copy(
@@ -379,7 +516,7 @@ def _extract_json_block(text: str) -> str:
 
 def plan_deck_spec(
     bundle: WeeklyEvidenceBundle,
-    repo: Repository,
+    repo: Repository | None = None,
     *,
     llm: LLMClient | None = None,
     budget: BudgetGuard | None = None,

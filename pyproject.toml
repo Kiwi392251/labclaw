@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "labclaw"
-version = "0.1.0"
-description = "Lightweight, open-source, BYOK AI research agent CLI with SQLite resumability, DOI/evidence anti-hallucination, local/SSH execution, and weekly academic PPTX generation."
+version = "0.2.0"
+description = "Evidence-first academic weekly group-meeting PPTX & experiment post-mortem engine + BYOK research agent CLI, MCP Server, and Agent Skill."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"

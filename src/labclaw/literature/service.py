@@ -183,6 +183,9 @@ def deduplicate_candidates(candidates: list[PaperCandidate]) -> list[PaperCandid
             ex.venue = ex.venue or cand.venue
             ex.year = ex.year or cand.year
             ex.citation_count = ex.citation_count if ex.citation_count is not None else cand.citation_count
+            if cand.is_retracted:
+                ex.is_retracted = True
+                ex.retraction_detail = ex.retraction_detail or cand.retraction_detail
             if not ex.authors and cand.authors:
                 ex.authors = cand.authors
             if ex.source != cand.source:

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import typer
 from rich.table import Table
@@ -21,13 +23,27 @@ from labclaw.config import (
     render_default_config_toml,
 )
 from labclaw.db import Database, Repository
+from labclaw.demo import run_offline_demo
 from labclaw.engine.orchestrator import build_state_machine
 from labclaw.engine.state_machine import RunOutcome
 from labclaw.errors import LabClawError, RemoteJobWaitingError
 from labclaw.executors import LocalVenvExecutor, SafetyDecision, SSHDetachedExecutor
-from labclaw.literature import LiteratureService
+from labclaw.literature import (
+    ArxivClient,
+    LiteratureService,
+    OpenAlexClient,
+    PaperVerifier,
+    format_citation,
+    verify_external_file,
+)
 from labclaw.llm import build_llm_client
-from labclaw.ppt import aggregate_weekly_evidence, plan_deck_spec, render_deck_to_pptx
+from labclaw.mcp_server import LabClawMCPServer
+from labclaw.ppt import (
+    aggregate_weekly_evidence,
+    plan_deck_spec,
+    render_deck_to_pptx,
+    scan_project_directory,
+)
 from labclaw.ui import (
     console,
     print_banner,
@@ -225,6 +241,12 @@ def cmd_lit(
         "--source",
         help="Literature source: both, openalex (best for non-CS/physics fields), or arxiv.",
     ),
+    output_format: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="Output style in --no-llm mode: table, gbt7714, apa7, ieee, or bibtex.",
+    ),
     max_budget: float | None = typer.Option(None, "--max-budget", help="Hard USD budget cap."),
     no_llm: bool = typer.Option(
         False,
@@ -238,6 +260,10 @@ def cmd_lit(
     chosen_source = source.strip().lower()
     if chosen_source not in {"both", "openalex", "arxiv"}:
         print_error(f"Invalid --source '{source}'. Choose one of: both, openalex, arxiv.")
+        raise typer.Exit(1)
+    chosen_format = output_format.strip().lower()
+    if chosen_format not in {"table", "gbt7714", "apa7", "ieee", "bibtex"}:
+        print_error(f"Invalid --format '{output_format}'. Choose: table, gbt7714, apa7, ieee, bibtex.")
         raise typer.Exit(1)
 
     with Database(paths.db_path) as db:
@@ -275,22 +301,32 @@ def cmd_lit(
             finally:
                 svc.close()
 
-            table = Table(title=f"Verified Papers ({len(verified)}/{len(papers)})")
-            table.add_column("Paper ID", style="cyan")
-            table.add_column("Status", style="green")
-            table.add_column("Year")
-            table.add_column("Identifier")
-            table.add_column("Title")
-            for p in verified:
-                ident = p.get("doi") or f"arXiv:{p.get('arxiv_id')}"
-                table.add_row(
-                    str(p["paper_id"]),
-                    str(p["verification_status"]),
-                    str(p.get("year") or "-"),
-                    str(ident),
-                    str(p["title"])[:65],
-                )
-            console.print(table)
+            retracted = [p for p in papers if p["verification_status"] == "retracted"]
+            if retracted:
+                print_warning(f"Blocked {len(retracted)} RETRACTED paper(s) from verified bibliography.")
+
+            if chosen_format == "table":
+                table = Table(title=f"Verified Papers ({len(verified)}/{len(papers)})")
+                table.add_column("Paper ID", style="cyan")
+                table.add_column("Status", style="green")
+                table.add_column("Year")
+                table.add_column("Identifier")
+                table.add_column("Title")
+                for p in verified:
+                    ident = p.get("doi") or f"arXiv:{p.get('arxiv_id')}"
+                    table.add_row(
+                        str(p["paper_id"]),
+                        str(p["verification_status"]),
+                        str(p.get("year") or "-"),
+                        str(ident),
+                        str(p["title"])[:65],
+                    )
+                console.print(table)
+            else:
+                console.print(f"\n[bold cyan]Formatted Citations ({chosen_format.upper()}):[/bold cyan]")
+                for idx, p in enumerate(verified, start=1):
+                    line = format_citation(p, style=chosen_format)  # type: ignore[arg-type]
+                    console.print(f"[{idx}] {line}" if chosen_format != "bibtex" else line)
             print_success(f"Exported BibTeX: {paths.bibtex_path}")
             print_success(f"Exported digest: {paths.digest_path}")
             return
@@ -540,6 +576,9 @@ def cmd_resume(
 def cmd_ppt(
     days: int | None = typer.Option(None, "--days", "-d", help="Aggregate records from the past N days (default 7)."),
     lang: str | None = typer.Option(None, "--lang", "-l", help="Slide language: zh or en."),
+    cite_style: str = typer.Option(
+        "ieee", "--cite-style", help="Slide citation footnote format: ieee, apa7, or gbt7714."
+    ),
     output: Path | None = typer.Option(None, "--output", "-o", help="Output .pptx file path."),
     template: Path | None = typer.Option(None, "--template", "-t", help="Optional custom .pptx slide master."),
     no_llm: bool = typer.Option(
@@ -550,10 +589,16 @@ def cmd_ppt(
     paths, cfg = _require_workspace()
     n_days = days or cfg.ppt.default_days
     chosen_lang = "en" if (lang or cfg.ppt.default_lang).lower() == "en" else "zh"
+    chosen_style_raw = cite_style.strip().lower()
+    if chosen_style_raw not in {"ieee", "apa7", "gbt7714"}:
+        print_error(f"Invalid --cite-style '{cite_style}'. Choose: ieee, apa7, gbt7714.")
+        raise typer.Exit(1)
+    chosen_style: Literal["ieee", "apa7", "gbt7714"] = chosen_style_raw  # type: ignore[assignment]
 
     with Database(paths.db_path) as db:
         repo = Repository(db)
         bundle = aggregate_weekly_evidence(repo, paths, cfg, days=n_days)
+        bundle.cite_style = chosen_style
 
         llm = None
         if not no_llm:
@@ -593,6 +638,191 @@ def cmd_ppt(
         f"Slides: {len(deck.slides)} | Papers: {bundle.kpis['verified_papers']} | "
         f"Figures: {bundle.kpis['figures']} | Failures: {bundle.kpis['failures']}"
     )
+
+
+@app.command("weekly")
+def cmd_weekly(
+    project_dir: Path = typer.Argument(
+        Path("."),
+        help="Any existing research project directory (no prior `labclaw init` required).",
+    ),
+    days: int = typer.Option(7, "--days", "-d", help="Lookback window in days."),
+    lang: str = typer.Option("zh", "--lang", help="Presentation language: zh or en."),
+    cite_style: str = typer.Option(
+        "ieee",
+        "--cite-style",
+        help="Slide citation footnote format: ieee, apa7, or gbt7714.",
+    ),
+    template: Path | None = typer.Option(
+        None, "--template", "-t", help="Optional custom lab/department .pptx master template."
+    ),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Output .pptx file path."),
+    author: str = typer.Option("", "--author", help="Author name for cover slide."),
+    lab_name: str = typer.Option("", "--lab", help="Lab or research group name for cover slide."),
+    name: str | None = typer.Option(None, "--name", help="Project title override."),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Skip live Crossref/OpenAlex/arXiv DOI verification (parse local bibliography only).",
+    ),
+    no_llm: bool = typer.Option(
+        True,
+        "--no-llm/--llm",
+        help="Zero-token deterministic mode by default; pass --llm to polish slides with BYOK LLM.",
+    ),
+) -> None:
+    """Scan any research repo (git diff, metrics, PNGs, crash logs, .bib/PDFs) -> 16:9 weekly group-meeting .pptx."""
+    target = project_dir.resolve()
+    if not target.is_dir():
+        print_error(f"Project directory not found: {target}")
+        raise typer.Exit(1)
+
+    chosen_lang: Literal["zh", "en"] = "en" if lang.strip().lower().startswith("en") else "zh"
+    chosen_style_raw = cite_style.strip().lower()
+    if chosen_style_raw not in {"ieee", "apa7", "gbt7714"}:
+        print_error(f"Invalid --cite-style '{cite_style}'. Choose: ieee, apa7, gbt7714.")
+        raise typer.Exit(1)
+    chosen_style: Literal["ieee", "apa7", "gbt7714"] = chosen_style_raw  # type: ignore[assignment]
+
+    print_banner("Evidence-First Weekly Group Meeting PPT", f"{target} (past {days}d)")
+    bundle = scan_project_directory(
+        target,
+        days=days,
+        verify_online=not offline,
+        cite_style=chosen_style,
+        author=author,
+        lab_name=lab_name,
+        project_name=name,
+    )
+
+    llm = None
+    if not no_llm:
+        try:
+            ws_root = find_workspace_root(target)
+            cfg = load_config(ws_root)
+            llm = build_llm_client(cfg.strong_model)
+        except LabClawError as exc:
+            print_warning(f"{exc} Falling back to zero-token deterministic academic template.")
+
+    deck, warnings = plan_deck_spec(
+        bundle,
+        repo=None,
+        llm=llm,
+        lang=chosen_lang,
+        use_llm=(llm is not None and not no_llm),
+    )
+    for w in warnings:
+        print_warning(w)
+
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
+    out_path = (output or (target / f"group_meeting_{stamp}.pptx")).resolve()
+    render_deck_to_pptx(deck, bundle, repo=None, output_path=out_path, template_path=template)
+
+    print_success(f"Generated 16:9 PPTX: {out_path}")
+    print_success(
+        f"Slides: {len(deck.slides)} | Git Commits: {len(bundle.code_changes)} | "
+        f"Papers: {len(bundle.papers)} (retracted blocked: {len(bundle.retracted_papers)}) | "
+        f"Experiments: {len(bundle.experiments)} | Figures: {len(bundle.figures)} | "
+        f"Failures: {len(bundle.failures)}"
+    )
+
+
+@app.command("verify")
+def cmd_verify(
+    file_path: Path = typer.Argument(..., help="Path to .bib, .tex, .md, or .txt file to audit."),
+    offline: bool = typer.Option(False, "--offline", help="Parse identifiers without network lookup."),
+    as_json: bool = typer.Option(False, "--json", help="Print machine-readable JSON audit report."),
+) -> None:
+    """Audit citations (DOIs, arXiv IDs, BibTeX entries) for hallucinations, title mismatches, and retractions."""
+    target = file_path.resolve()
+    if not target.is_file():
+        print_error(f"File not found: {target}")
+        raise typer.Exit(1)
+
+    oa = OpenAlexClient(retry_delay=0.5)
+    ax = ArxivClient(retry_delay=1.0)
+    verifier = PaperVerifier(openalex=oa, arxiv=ax)
+    try:
+        report = verify_external_file(target, verifier=verifier, verify_online=not offline)
+    finally:
+        verifier.close()
+        oa.close()
+        ax.close()
+
+    if as_json:
+        console.print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print_banner("Citation & Retraction Audit", str(target))
+        table = Table(
+            title=(
+                f"Total: {report['total']} | Verified: {report['verified']} | "
+                f"Retracted: {report['retracted']} | Mismatch: {report['mismatch']} | "
+                f"Unverified: {report['unverified']}"
+            )
+        )
+        table.add_column("Ref", style="cyan")
+        table.add_column("Status", style="bold")
+        table.add_column("Identifier")
+        table.add_column("Detail")
+        color_map = {
+            "verified_doi": "green",
+            "verified_arxiv": "green",
+            "retracted": "bold red",
+            "mismatch": "red",
+            "unverified": "yellow",
+            "local_unverified": "dim",
+        }
+        for item in report["items"]:
+            st = str(item["status"])
+            col = color_map.get(st, "white")
+            ident = item.get("doi") or (f"arXiv:{item['arxiv_id']}" if item.get("arxiv_id") else "-")
+            table.add_row(str(item["ref"]), f"[{col}]{st}[/{col}]", str(ident), str(item["detail"])[:80])
+        console.print(table)
+
+    if not offline and not report["ok"] and report["total"] > 0:
+        raise typer.Exit(1)
+
+
+@app.command("demo")
+def cmd_demo(
+    directory: Path = typer.Option(
+        Path("/tmp/labclaw-demo"),
+        "--dir",
+        "-d",
+        help="Temporary directory where the sample research repo and demo PPTX will be created.",
+    ),
+    lang: str = typer.Option("zh", "--lang", help="Demo slide language: zh or en."),
+    cite_style: str = typer.Option("ieee", "--cite-style", help="Citation style: ieee, apa7, or gbt7714."),
+) -> None:
+    """Zero-key, fully offline 3-second showcase: sample git repo + OOM crash + curve PNG -> 16:9 group meeting .pptx."""
+    chosen_lang: Literal["zh", "en"] = "en" if lang.strip().lower().startswith("en") else "zh"
+    chosen_style_raw = cite_style.strip().lower()
+    if chosen_style_raw not in {"ieee", "apa7", "gbt7714"}:
+        print_error(f"Invalid --cite-style '{cite_style}'. Choose: ieee, apa7, gbt7714.")
+        raise typer.Exit(1)
+    chosen_style: Literal["ieee", "apa7", "gbt7714"] = chosen_style_raw  # type: ignore[assignment]
+
+    res = run_offline_demo(directory, lang=chosen_lang, cite_style=chosen_style)
+    kpis = res["kpis"]
+    print_banner("LabClaw Offline Demo Complete (Zero API Keys)", res["pptx_path"])
+    print_success(f"Sample project repo: {res['demo_dir']}")
+    print_success(f"Generated 16:9 PPTX: {res['pptx_path']} ({res['slide_count']} slides)")
+    print_success(
+        f"Auto-mined evidence: {kpis.get('code_commits', 0)} Git commits | "
+        f"{kpis.get('experiments_total', 0)} experiments | {kpis.get('figures', 0)} real PNG chart | "
+        f"{kpis.get('failures', 0)} failure/retraction records (incl. OOM + NaN + blocked retracted DOI)"
+    )
+
+
+@app.command("mcp")
+def cmd_mcp(
+    cwd: Path | None = typer.Option(
+        None, "--cwd", help="Default working directory for relative paths in MCP tool calls."
+    ),
+) -> None:
+    """Start the zero-dependency JSON-RPC 2.0 MCP Server over stdio (for Claude Code, Cursor, Codex & Antigravity)."""
+    server = LabClawMCPServer(default_cwd=cwd)
+    server.serve_stdio()
 
 
 @app.command("status")
