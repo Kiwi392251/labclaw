@@ -96,31 +96,91 @@ def build_experiment_phase(
                     script_args=script_args,
                 )
 
-            return {
+            payload: dict[str, Any] = {
                 "exp_id": res.exp_id,
                 "status": res.status,
                 "exit_code": res.exit_code,
                 "metrics": res.metrics,
                 "figure_paths": res.figure_paths,
-                "stdout_tail": res.stdout[-1500:],
-                "stderr_tail": res.stderr[-1500:],
+                "stdout_tail": res.stdout[-2500:],
+                "stderr_tail": res.stderr[-4000:],
+                "stderr_truncated": len(res.stderr) > 4000,
+                "stdout_truncated": len(res.stdout) > 2500,
                 "failure_id": res.failure_id,
                 "failure_category": res.failure_category,
             }
+            if res.status != "completed":
+                payload["error_headline"] = res.error_headline
+                payload["failing_line"] = res.failing_line
+                if res.code_context:
+                    payload["code_context"] = res.code_context
+                if res.missing_module:
+                    payload["missing_module"] = res.missing_module
+                    payload["suggested_package"] = res.suggested_package
+            return payload
 
         def _tool_list_run_experiments(args: dict[str, Any]) -> dict[str, Any]:
             exps = repo.list_experiments(run_id=run_id)
+            fails_by_exp: dict[str, dict[str, Any]] = {}
+            for f in repo.list_failures(run_id=run_id):
+                eid = f.get("exp_id")
+                if eid and eid not in fails_by_exp:
+                    fails_by_exp[str(eid)] = f
+            items: list[dict[str, Any]] = []
+            for e in exps:
+                entry: dict[str, Any] = {
+                    "exp_id": e["exp_id"],
+                    "title": e["title"],
+                    "status": e["status"],
+                    "exit_code": e.get("exit_code"),
+                    "metrics": e.get("metrics"),
+                }
+                fail = fails_by_exp.get(str(e["exp_id"]))
+                if fail is not None:
+                    entry["failure_id"] = fail["failure_id"]
+                    entry["failure_category"] = fail["category"]
+                    entry["root_cause"] = fail.get("root_cause")
+                items.append(entry)
+            return {"experiments": items}
+
+        def _tool_read_experiment_logs(args: dict[str, Any]) -> dict[str, Any]:
+            eid = str(args.get("exp_id") or "").strip()
+            stream = str(args.get("stream") or "stderr").strip().lower()
+            if stream not in {"stderr", "stdout", "script"}:
+                return {"ok": False, "error": "stream must be one of: stderr, stdout, script."}
+            exp = repo.get_experiment(eid)
+            if exp is None or exp.get("run_id") != run_id:
+                return {"ok": False, "error": f"Experiment '{eid}' not found in current run."}
+            ws_root = local_executor.paths.root.resolve()
+            exp_dir = (ws_root / str(exp["workdir"])).resolve()
+            try:
+                exp_dir.relative_to(ws_root)
+            except ValueError:
+                return {"ok": False, "error": "Experiment directory escapes workspace root."}
+
+            fname = {"stderr": "stderr.log", "stdout": "stdout.log", "script": "script.py"}[stream]
+            fpath = exp_dir / fname
+            if not fpath.is_file():
+                return {"ok": False, "error": f"Log file '{fname}' not found for {eid}."}
+            raw_text = fpath.read_text(encoding="utf-8", errors="replace")
+            if stream == "script":
+                text = "\n".join(f"{idx:4d}: {line}" for idx, line in enumerate(raw_text.splitlines(), start=1))
+            else:
+                text = raw_text
+            raw_limit = args.get("tail_chars")
+            try:
+                limit = max(200, min(12000, int(raw_limit))) if raw_limit is not None else 8000
+            except (TypeError, ValueError):
+                limit = 8000
+            truncated = len(text) > limit
+            content = text[-limit:] if (truncated and stream != "script") else text[:limit]
             return {
-                "experiments": [
-                    {
-                        "exp_id": e["exp_id"],
-                        "title": e["title"],
-                        "status": e["status"],
-                        "exit_code": e.get("exit_code"),
-                        "metrics": e.get("metrics"),
-                    }
-                    for e in exps
-                ]
+                "ok": True,
+                "exp_id": eid,
+                "stream": stream,
+                "total_chars": len(text),
+                "truncated": truncated,
+                "content": content,
             }
 
         def _tool_record_lesson(args: dict[str, Any]) -> dict[str, Any]:
@@ -179,9 +239,33 @@ def build_experiment_phase(
         )
         registry.register(
             name="list_run_experiments",
-            description="Inspect experiments already completed or synced for this run.",
+            description="Inspect experiments already completed or failed for this run, including recorded root causes.",
             parameters={"type": "object", "properties": {}},
             handler=_tool_list_run_experiments,
+        )
+        registry.register(
+            name="read_experiment_logs",
+            description=(
+                "Read full stderr.log, stdout.log, or line-numbered script.py for a previous experiment "
+                "in this run when debugging a failure or truncated traceback."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "exp_id": {"type": "string"},
+                    "stream": {
+                        "type": "string",
+                        "enum": ["stderr", "stdout", "script"],
+                        "description": "Which file to read (default: stderr).",
+                    },
+                    "tail_chars": {
+                        "type": "integer",
+                        "description": "Maximum characters to return (default 8000, max 12000).",
+                    },
+                },
+                "required": ["exp_id"],
+            },
+            handler=_tool_read_experiment_logs,
         )
         registry.register(
             name="record_failure_lesson",
@@ -231,8 +315,10 @@ def build_experiment_phase(
             "2. Write concise, self-contained Python scripts (~60-120 lines) that save JSON metrics to "
             "`os.environ['LABCLAW_METRICS_PATH']` and raster `.png` plots to `os.environ['LABCLAW_EXP_DIR'] + '/artifacts/'` "
             "(prefer `.png` over `.svg` so figures embed cleanly in `.pptx`).\n"
-            "3. If an experiment fails, analyze stderr, call `record_failure_lesson` with root_cause & lesson_learned, "
-            "then fix and retry (up to 4 attempts total).\n"
+            "3. If an experiment fails, inspect `error_headline`, `failing_line`, `code_context`, and `stderr_tail` "
+            "(or call `read_experiment_logs` to view the full log / line-numbered `script.py`), call "
+            "`record_failure_lesson` with the exact root_cause & lesson_learned, then fix the specific bug "
+            "and retry (up to 4 attempts total).\n"
             "4. Never fabricate metrics; report exact observed numbers from `run_experiment`."
         )
         user_prompt = (

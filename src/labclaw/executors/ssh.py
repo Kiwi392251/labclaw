@@ -16,9 +16,11 @@ from labclaw.config import ExecutionConfig, WorkspacePaths
 from labclaw.db.repository import Repository, new_id
 from labclaw.errors import ExecutionError, NetworkInterruptedError, RemoteJobWaitingError
 from labclaw.executors.base import (
+    ErrorDiagnostic,
     ExecutionResult,
     classify_failure,
     collect_and_register_artifacts,
+    extract_error_diagnostic,
     has_nan_or_inf,
     load_metrics_json,
 )
@@ -372,27 +374,37 @@ class SSHDetachedExecutor:
 
         exit_code = poll_state.exit_code if poll_state.exit_code is not None else (0 if poll_state.status == "completed" else 1)
         diverged = exit_code == 0 and has_nan_or_inf(metrics)
+        diag: ErrorDiagnostic | None = None
         if poll_state.status == "completed" and exit_code == 0 and not diverged:
             final_status = "completed"
             failure_id = None
             failure_category = None
         else:
             final_status = "failed"
+            diag = extract_error_diagnostic(
+                stderr=stderr,
+                stdout=stdout,
+                script_path=exp_dir / "script.py",
+            )
             failure_category, cause = classify_failure(
                 exit_code=exit_code,
                 stderr=stderr,
                 stdout=stdout,
                 metrics=metrics,
+                diagnostic=diag,
             )
             if poll_state.oom_suspected:
                 failure_category = "oom"
                 cause = "Remote process disappeared unexpectedly without writing exit_code (likely OOM killer / SIGKILL)."
+            raw_tb = diag.traceback_excerpt or (
+                stderr.strip()[-6000:] if stderr.strip() else stdout.strip()[-3000:]
+            )
             fail_rec = self.repo.add_failure(
                 run_id=str(exp["run_id"]),
                 exp_id=str(exp["exp_id"]),
                 category=failure_category,
                 summary=f"Remote SSH experiment '{exp['title']}' on {job['ssh_host']} failed: {cause}",
-                raw_traceback=stderr[-4000:] if stderr else stdout[-2000:],
+                raw_traceback=raw_tb,
                 root_cause=cause,
             )
             failure_id = fail_rec["failure_id"]
@@ -423,6 +435,11 @@ class SSHDetachedExecutor:
             figure_paths=figure_paths,
             failure_id=failure_id,
             failure_category=failure_category,
+            error_headline=diag.headline if diag else None,
+            failing_line=diag.failing_line if diag else None,
+            code_context=diag.code_context if diag else "",
+            missing_module=diag.missing_module if diag else None,
+            suggested_package=diag.suggested_package if diag else None,
         )
 
     def wait_and_sync(

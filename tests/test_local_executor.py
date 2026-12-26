@@ -355,3 +355,162 @@ def test_experiment_phase_injects_preflight_packages_and_wires_install_tool(
 
     assert "Local Python pre-flight packages:" not in seen_prompts[0]
     assert "install_packages" not in seen_tool_names[0]
+
+
+def test_local_executor_extracts_traceback_syntax_and_missing_module_diagnostics(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    run = repo.create_run(goal="Error diagnostic tests", target_phases=["experiment"])
+    executor = LocalVenvExecutor(repo=repo, paths=workspace, config=ExecutionConfig())
+
+    # 1) Runtime KeyError -> exact headline, failing line, highlighted source snippet, and SQLite root_cause
+    runtime_script = "\n".join(
+        [
+            "data = {'recall': 0.91}",
+            "def read_metric(d):",
+            "    return d['missing_key']",
+            "read_metric(data)",
+        ]
+    )
+    res_key = executor.run_script(
+        run_id=run["run_id"],
+        title="KeyError Trial",
+        script_content=runtime_script,
+    )
+    assert res_key.status == "failed"
+    assert res_key.failure_category == "code_error"
+    assert res_key.error_headline is not None and "KeyError: 'missing_key'" in res_key.error_headline
+    assert res_key.failing_line == 3
+    assert ">>>    3:     return d['missing_key']" in res_key.code_context
+
+    fails_after_key = repo.list_failures(run_id=run["run_id"])
+    assert "KeyError: 'missing_key'" in str(fails_after_key[0]["root_cause"])
+    assert "script.py:3" in str(fails_after_key[0]["root_cause"])
+    assert "Traceback (most recent call last):" in str(fails_after_key[0]["raw_traceback"])
+
+    # 2) SyntaxError (no 'Traceback' header) -> still extracts SyntaxError & line number
+    syntax_script = "x = 1\ny = (2 + 3\nprint(x, y)\n"
+    res_syn = executor.run_script(
+        run_id=run["run_id"],
+        title="SyntaxError Trial",
+        script_content=syntax_script,
+    )
+    assert res_syn.status == "failed"
+    assert res_syn.failure_category == "code_error"
+    assert res_syn.error_headline is not None and "SyntaxError" in res_syn.error_headline
+    assert res_syn.failing_line == 2
+    assert ">>>    2: y = (2 + 3" in res_syn.code_context
+
+    # 3) ModuleNotFoundError -> extracts missing_module and maps sklearn -> scikit-learn
+    mod_script = "import sklearn.metrics\nprint('ok')\n"
+    res_mod = executor.run_script(
+        run_id=run["run_id"],
+        title="Missing Module Trial",
+        script_content=mod_script,
+    )
+    assert res_mod.status == "failed"
+    assert res_mod.failure_category == "env_error"
+    assert res_mod.missing_module == "sklearn"
+    assert res_mod.suggested_package == "scikit-learn"
+    mod_fail = [f for f in repo.list_failures(run_id=run["run_id"]) if f["exp_id"] == res_mod.exp_id][0]
+    assert "sklearn" in str(mod_fail["root_cause"])
+    assert "scikit-learn" in str(mod_fail["root_cause"])
+
+
+def test_experiment_phase_surfaces_diagnostics_and_read_experiment_logs_tool(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    import json
+
+    cfg = load_config(workspace.root)
+    local_exec = LocalVenvExecutor(
+        repo=repo, paths=workspace, config=cfg.execution, auto_approve=True
+    )
+    ssh_exec = SSHDetachedExecutor(
+        repo=repo, paths=workspace, config=cfg.execution, project_name=cfg.project_name
+    )
+
+    captured_tool_outputs: list[dict[str, Any]] = []
+
+    class _DiagnosticLLM:
+        provider = "openai_compat"
+        model = "gpt-4o-mini"
+
+        def __init__(self) -> None:
+            self.step = 0
+            self.failed_exp_id = ""
+
+        def complete(self, messages, *, tools=None, json_mode=False) -> LLMResponse:
+            self.step += 1
+            if self.step == 1:
+                assert "read_experiment_logs" in [t.name for t in (tools or [])]
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="exp_fail_1",
+                            name="run_experiment",
+                            arguments={
+                                "title": "Broken Division",
+                                "script_content": "a = 10\nb = 0\nprint(a / b)\n",
+                            },
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=40, completion_tokens=20),
+                    model="gpt-4o-mini",
+                    provider="openai_compat",
+                )
+            if self.step == 2:
+                last_tool = json.loads(messages[-1].content)
+                captured_tool_outputs.append(last_tool)
+                self.failed_exp_id = str(last_tool["exp_id"])
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="read_log_1",
+                            name="read_experiment_logs",
+                            arguments={"exp_id": self.failed_exp_id, "stream": "script"},
+                        ),
+                        ToolCall(
+                            id="read_err_1",
+                            name="read_experiment_logs",
+                            arguments={"exp_id": self.failed_exp_id, "stream": "stderr"},
+                        ),
+                    ],
+                    usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
+                    model="gpt-4o-mini",
+                    provider="openai_compat",
+                )
+            captured_tool_outputs.append(json.loads(messages[-2].content))
+            captured_tool_outputs.append(json.loads(messages[-1].content))
+            return LLMResponse(
+                content="Diagnosed ZeroDivisionError on line 3 via structured diagnostics and log inspection.",
+                usage=TokenUsage(prompt_tokens=60, completion_tokens=20),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            )
+
+    run = repo.create_run(goal="Test experiment diagnostic loop", target_phases=["experiment"])
+    phase = build_experiment_phase(
+        repo=repo,
+        config=cfg,
+        llm=_DiagnosticLLM(),
+        local_executor=local_exec,
+        ssh_executor=ssh_exec,
+    )
+    phase(run["run_id"], run)
+
+    run_exp_out = captured_tool_outputs[0]
+    assert run_exp_out["status"] == "failed"
+    assert "ZeroDivisionError" in str(run_exp_out["error_headline"])
+    assert run_exp_out["failing_line"] == 3
+    assert ">>>    3: print(a / b)" in str(run_exp_out["code_context"])
+
+    script_out = captured_tool_outputs[1]
+    assert script_out["ok"] is True
+    assert "   3: print(a / b)" in script_out["content"]
+
+    stderr_out = captured_tool_outputs[2]
+    assert stderr_out["ok"] is True
+    assert "ZeroDivisionError" in stderr_out["content"]

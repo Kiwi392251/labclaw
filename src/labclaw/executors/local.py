@@ -16,9 +16,11 @@ from labclaw.config import ExecutionConfig, WorkspacePaths
 from labclaw.db.repository import Repository, new_id
 from labclaw.errors import SafetyBlockedError
 from labclaw.executors.base import (
+    ErrorDiagnostic,
     ExecutionResult,
     classify_failure,
     collect_and_register_artifacts,
+    extract_error_diagnostic,
     has_nan_or_inf,
     load_metrics_json,
 )
@@ -348,25 +350,31 @@ class LocalVenvExecutor:
         )
 
         diverged = exit_code == 0 and has_nan_or_inf(metrics)
+        diag: ErrorDiagnostic | None = None
         if exit_code == 0 and not timed_out and not diverged:
             status = "completed"
             failure_id = None
             failure_category = None
         else:
             status = "timeout" if timed_out else "failed"
+            diag = extract_error_diagnostic(stderr=stderr, stdout=stdout, script_path=script_path)
             failure_category, cause = classify_failure(
                 exit_code=exit_code,
                 stderr=stderr,
                 stdout=stdout,
                 timed_out=timed_out,
                 metrics=metrics,
+                diagnostic=diag,
+            )
+            raw_tb = diag.traceback_excerpt or (
+                stderr.strip()[-6000:] if stderr.strip() else stdout.strip()[-3000:]
             )
             fail_rec = self.repo.add_failure(
                 run_id=run_id,
                 exp_id=eid,
                 category=failure_category,
                 summary=f"Experiment '{title}' ({eid}) {status}: {cause}",
-                raw_traceback=stderr[-4000:] if stderr else stdout[-2000:],
+                raw_traceback=raw_tb,
                 root_cause=cause,
             )
             failure_id = fail_rec["failure_id"]
@@ -391,6 +399,11 @@ class LocalVenvExecutor:
             figure_paths=figure_paths,
             failure_id=failure_id,
             failure_category=failure_category,
+            error_headline=diag.headline if diag else None,
+            failing_line=diag.failing_line if diag else None,
+            code_context=diag.code_context if diag else "",
+            missing_module=diag.missing_module if diag else None,
+            suggested_package=diag.suggested_package if diag else None,
         )
 
     def run_shell(

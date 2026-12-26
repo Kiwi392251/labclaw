@@ -137,8 +137,8 @@ def render_failures_table(failures: list[dict[str, Any]]) -> Table:
         table.add_row(
             escape(str(f["failure_id"])),
             escape(str(f["category"])),
-            escape(str(f["summary"])[:80]),
-            escape(str(f.get("root_cause") or "-")[:80]),
-            escape(str(f.get("lesson_learned") or "-")[:80]),
+            escape(str(f["summary"])[:140]),
+            escape(str(f.get("root_cause") or "-")[:140]),
+            escape(str(f.get("lesson_learned") or "-")[:120]),
         )
     return table

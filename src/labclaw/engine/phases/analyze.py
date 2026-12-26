@@ -46,10 +46,12 @@ def build_analyze_phase(
                 "failures": [
                     {
                         "failure_id": f["failure_id"],
+                        "exp_id": f.get("exp_id"),
                         "category": f["category"],
                         "summary": f["summary"],
                         "root_cause": f.get("root_cause"),
                         "lesson_learned": f.get("lesson_learned"),
+                        "raw_traceback_tail": (f.get("raw_traceback") or "")[-1200:],
                     }
                     for f in fails
                 ],

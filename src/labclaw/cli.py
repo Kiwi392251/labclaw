@@ -404,10 +404,14 @@ def cmd_exp(
                     f"Experiment {res.exp_id} completed! Metrics={res.metrics} | Figures={len(res.figure_paths)}"
                 )
             else:
+                detail = f" — {res.error_headline}" if res.error_headline else ""
+                loc = f" (script.py:{res.failing_line})" if res.failing_line else ""
                 print_error(
-                    f"Experiment {res.exp_id} {res.status} (exit={res.exit_code}, category={res.failure_category}). "
-                    f"Logged failure {res.failure_id}."
+                    f"Experiment {res.exp_id} {res.status} (exit={res.exit_code}, category={res.failure_category})"
+                    f"{loc}{detail}. Logged failure {res.failure_id}."
                 )
+                if res.code_context:
+                    console.print(f"[dim]{res.code_context}[/dim]")
                 raise typer.Exit(1)
             return
 
