@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from typing import Literal
 
 import httpx
 
@@ -30,6 +32,122 @@ from labclaw.literature.models import (
 )
 from labclaw.literature.openalex import OpenAlexClient
 from labclaw.literature.verifier import PaperVerifier
+
+_EN_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "how", "in",
+    "into", "is", "it", "of", "on", "or", "that", "the", "their", "this", "to",
+    "vs", "versus", "what", "when", "with", "between", "during", "under", "over",
+}
+
+# Cross-domain generic academic terms that frequently cause false positives on arXiv
+# (e.g. "efficiency", "strategy", "training" matching physics/CS papers during a sports-science query).
+_GENERIC_ACADEMIC_WORDS = {
+    "analysis", "approach", "based", "behavior", "behaviour", "case", "comparison",
+    "control", "data", "deep", "design", "dynamic", "effect", "effects", "efficiency",
+    "efficient", "empirical", "evaluation", "experimental", "fast", "framework",
+    "high", "impact", "improved", "large", "learning", "long", "low", "method",
+    "methods", "model", "modeling", "modelling", "models", "multi", "new", "novel",
+    "optimal", "optimization", "performance", "rate", "rates", "research", "review",
+    "short", "small", "strategies", "strategy", "study", "survey", "system", "systems",
+    "task", "technique", "techniques", "test", "theory", "time", "training", "using",
+}
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
+
+
+def _stem_token(tok: str) -> str:
+    t = tok.lower()
+    if len(t) <= 4 or not t.isascii():
+        return t
+    for suffix in ("ing", "tion", "ment", "ness", "ed", "es", "s"):
+        if t.endswith(suffix) and len(t) - len(suffix) >= 3:
+            return t[: -len(suffix)]
+    return t
+
+
+def extract_query_terms(query: str) -> tuple[set[str], set[str]]:
+    """Return (domain_specific_terms, all_meaningful_terms) extracted from a search query."""
+    raw_tokens = [m.group(0).lower() for m in _TOKEN_RE.finditer(query)]
+    all_terms = {t for t in raw_tokens if len(t) >= 2 and t not in _EN_STOPWORDS}
+    specific = {t for t in all_terms if t not in _GENERIC_ACADEMIC_WORDS}
+    return specific, all_terms
+
+
+def _text_token_stems(text: str) -> tuple[set[str], set[str], str]:
+    lower = text.lower()
+    raw = {m.group(0) for m in _TOKEN_RE.finditer(lower)}
+    stems = {_stem_token(t) for t in raw}
+    return raw, stems, lower
+
+
+def _term_matches(term: str, raw_tokens: set[str], stems: set[str], lower_text: str) -> bool:
+    if not term.isascii():
+        return term in lower_text
+    if term in raw_tokens:
+        return True
+    stem = _stem_token(term)
+    if stem in stems:
+        return True
+    # Allow prefix match for compound words like "paddle" -> "paddleboarding"
+    return len(stem) >= 4 and any(t.startswith(stem) for t in raw_tokens)
+
+
+def score_candidate_relevance(cand: PaperCandidate, query: str) -> tuple[float, int]:
+    """Score candidate relevance to `query`, returning (weighted_score, specific_term_hits)."""
+    specific_terms, all_terms = extract_query_terms(query)
+    if not all_terms:
+        return 1.0, 1
+
+    t_raw, t_stems, t_lower = _text_token_stems(cand.title or "")
+    a_raw, a_stems, a_lower = _text_token_stems(cand.abstract or "")
+
+    score = 0.0
+    specific_hits = 0
+    for term in all_terms:
+        in_title = _term_matches(term, t_raw, t_stems, t_lower)
+        in_abs = _term_matches(term, a_raw, a_stems, a_lower)
+        if not (in_title or in_abs):
+            continue
+        if term in specific_terms:
+            specific_hits += 1
+            if in_title:
+                score += 3.0
+            if in_abs:
+                score += 1.2
+        else:
+            if in_title:
+                score += 0.8
+            if in_abs:
+                score += 0.3
+    return score, specific_hits
+
+
+def filter_and_rank_candidates(
+    candidates: list[PaperCandidate],
+    query: str,
+    *,
+    limit: int = 10,
+) -> tuple[list[PaperCandidate], int]:
+    """Filter out off-topic papers (zero domain-term match) and rank by query relevance."""
+    specific_terms, all_terms = extract_query_terms(query)
+    if not all_terms:
+        return candidates[:limit], 0
+
+    scored: list[tuple[float, int, PaperCandidate]] = []
+    dropped = 0
+    for cand in candidates:
+        score, spec_hits = score_candidate_relevance(cand, query)
+        if specific_terms and spec_hits == 0:
+            dropped += 1
+            continue
+        if not specific_terms and score <= 0.0:
+            dropped += 1
+            continue
+        cites = int(cand.citation_count or 0)
+        scored.append((score, cites, cand))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]], dropped
 
 
 def deduplicate_candidates(candidates: list[PaperCandidate]) -> list[PaperCandidate]:
@@ -118,15 +236,19 @@ class LiteratureService:
         *,
         limit_per_source: int = 8,
         verify_limit: int = 10,
+        sources: Literal["both", "openalex", "arxiv"] = "both",
+        apply_relevance_filter: bool = True,
         on_progress: Callable[[str], None] | None = None,
     ) -> list[dict]:
-        """Search OpenAlex + arXiv concurrently, batch-verify arXiv IDs & DOIs, and persist to SQLite."""
+        """Search OpenAlex and/or arXiv, relevance-filter, live-verify DOIs/arXiv IDs, and persist."""
 
         def _notify(msg: str) -> None:
             if on_progress is not None:
                 on_progress(msg)
 
-        _notify("Searching OpenAlex & arXiv concurrently...")
+        use_oa = sources in {"both", "openalex"}
+        use_ax = sources in {"both", "arxiv"}
+        _notify(f"Searching {'OpenAlex & arXiv' if sources == 'both' else sources}...")
         oa_results: list[PaperCandidate] = []
         ax_results: list[PaperCandidate] = []
         errors: list[str] = []
@@ -138,26 +260,38 @@ class LiteratureService:
             return self.arxiv.search(query, limit=limit_per_source)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            f_oa = pool.submit(_fetch_oa)
-            f_ax = pool.submit(_fetch_ax)
-            try:
-                oa_results = f_oa.result()
-                _notify(f"OpenAlex returned {len(oa_results)} candidates.")
-            except NetworkInterruptedError as exc:
-                errors.append(f"OpenAlex: {exc}")
-                _notify(f"OpenAlex unavailable ({exc}); continuing with arXiv.")
-            try:
-                ax_results = f_ax.result()
-                _notify(f"arXiv returned {len(ax_results)} candidates.")
-            except NetworkInterruptedError as exc:
-                errors.append(f"arXiv: {exc}")
-                _notify(f"arXiv unavailable ({exc}); continuing with OpenAlex.")
+            f_oa = pool.submit(_fetch_oa) if use_oa else None
+            f_ax = pool.submit(_fetch_ax) if use_ax else None
+            if f_oa is not None:
+                try:
+                    oa_results = f_oa.result()
+                    _notify(f"OpenAlex returned {len(oa_results)} candidates.")
+                except NetworkInterruptedError as exc:
+                    errors.append(f"OpenAlex: {exc}")
+                    _notify(f"OpenAlex unavailable ({exc}); continuing with remaining source.")
+            if f_ax is not None:
+                try:
+                    ax_results = f_ax.result()
+                    _notify(f"arXiv returned {len(ax_results)} candidates.")
+                except NetworkInterruptedError as exc:
+                    errors.append(f"arXiv: {exc}")
+                    _notify(f"arXiv unavailable ({exc}); continuing with remaining source.")
 
-        if not oa_results and not ax_results and len(errors) == 2:
+        expected_sources = int(use_oa) + int(use_ax)
+        if not oa_results and not ax_results and len(errors) >= expected_sources and errors:
             raise NetworkInterruptedError("; ".join(errors))
 
         raw_results = [*oa_results, *ax_results]
-        deduped = deduplicate_candidates(raw_results)[:verify_limit]
+        deduped_all = deduplicate_candidates(raw_results)
+        if apply_relevance_filter:
+            deduped, dropped = filter_and_rank_candidates(deduped_all, query, limit=verify_limit)
+            if dropped > 0:
+                _notify(
+                    f"Relevance filter dropped {dropped} off-topic candidates; "
+                    f"keeping top {len(deduped)} relevant papers."
+                )
+        else:
+            deduped = deduped_all[:verify_limit]
         if not deduped:
             return []
 

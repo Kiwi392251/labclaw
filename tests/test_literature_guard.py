@@ -215,7 +215,7 @@ def test_search_verify_fulltext_fallback_and_dual_anti_hallucination(
         fulltext_transport=httpx.MockTransport(fulltext_handler),
     )
 
-    saved = svc.search_and_verify("sparse attention", verify_limit=10)
+    saved = svc.search_and_verify("sparse attention", verify_limit=10, apply_relevance_filter=False)
     by_title = {p["title"]: p for p in saved}
 
     # Layer 1: DOI / arXiv verification
@@ -303,7 +303,114 @@ def test_openalex_429_rate_limit_surfaces_warning_and_falls_back_to_arxiv(
         crossref_transport=httpx.MockTransport(lambda req: httpx.Response(404)),
     )
     saved = svc.search_and_verify("kv cache compression", on_progress=messages.append)
-    assert len(saved) == 2
-    assert all(p["verification_status"] == "verified_arxiv" for p in saved)
+    assert len(saved) == 1
+    assert saved[0]["verification_status"] == "verified_arxiv"
+    assert "Sparse KV Cache Compression" in saved[0]["title"]
     assert any("429" in m and "OpenAlex" in m for m in messages)
+    svc.close()
+
+
+def test_relevance_filter_drops_offtopic_arxiv_noise_on_non_cs_query(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    """Regression test: sports-science SUP pacing query must drop colloidal glass / earthquake / pruning noise."""
+    noisy_arxiv = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2501.00001v1</id>
+    <published>2025-01-01T00:00:00Z</published>
+    <title>Aging Efficiency in Colloidal Glasses Under Shear Strategy</title>
+    <summary>We analyze dynamic efficiency and shear strategy in dense colloidal glass systems.</summary>
+    <author><name>Physicist One</name></author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2501.00002v1</id>
+    <published>2025-01-02T00:00:00Z</published>
+    <title>Seismic Performance and Earthquake Engineering Strategy</title>
+    <summary>Structural evaluation of earthquake damping efficiency and control strategy.</summary>
+    <author><name>Engineer Two</name></author>
+  </entry>
+  <entry>
+    <id>http://arxiv.org/abs/2501.00003v1</id>
+    <published>2025-01-03T00:00:00Z</published>
+    <title>Neural Network Pruning Training Efficiency Strategy</title>
+    <summary>Improving deep learning training efficiency via magnitude pruning methods.</summary>
+    <author><name>ML Three</name></author>
+  </entry>
+</feed>
+"""
+
+    def openalex_sup(request: httpx.Request) -> httpx.Response:
+        if "search=" in str(request.url):
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "id": "https://openalex.org/W_SUP",
+                            "display_name": "Stroke Rate and Pacing Efficiency in Stand-Up Paddleboarding",
+                            "publication_year": 2020,
+                            "doi": "https://doi.org/10.1234/sup.2020.01",
+                            "cited_by_count": 42,
+                            "authorships": [{"author": {"display_name": "Ben Schram"}}],
+                            "abstract_inverted_index": {
+                                "Elite": [0],
+                                "paddleboarders": [1],
+                                "optimized": [2],
+                                "pacing": [3],
+                                "at": [4],
+                                "45": [5],
+                                "strokes": [6],
+                                "per": [7],
+                                "minute.": [8],
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    def crossref_sup(request: httpx.Request) -> httpx.Response:
+        if "10.1234/sup.2020.01" in request.url.path.lower():
+            return httpx.Response(
+                200,
+                json={"message": {"title": ["Stroke Rate and Pacing Efficiency in Stand-Up Paddleboarding"]}},
+            )
+        return httpx.Response(404)
+
+    arxiv_called = {"count": 0}
+
+    def arxiv_spy(request: httpx.Request) -> httpx.Response:
+        arxiv_called["count"] += 1
+        return httpx.Response(200, text=noisy_arxiv)
+
+    svc = LiteratureService(
+        repo=repo,
+        paths=workspace,
+        config=LiteratureConfig(),
+        openalex_transport=httpx.MockTransport(openalex_sup),
+        arxiv_transport=httpx.MockTransport(arxiv_spy),
+        crossref_transport=httpx.MockTransport(crossref_sup),
+    )
+
+    # 1) Even with sources="both", all 3 off-topic arXiv papers are dropped before SQLite!
+    messages: list[str] = []
+    saved = svc.search_and_verify(
+        "stand up paddle pacing strategy efficiency",
+        sources="both",
+        on_progress=messages.append,
+    )
+    assert len(saved) == 1
+    assert "Stand-Up Paddleboarding" in saved[0]["title"]
+    assert any("dropped 3 off-topic" in m for m in messages)
+    bib = workspace.bibtex_path.read_text(encoding="utf-8")
+    assert "Colloidal Glasses" not in bib
+    assert "Earthquake Engineering" not in bib
+    assert "Neural Network Pruning" not in bib
+
+    # 2) With sources="openalex", arXiv is not queried at all!
+    before = arxiv_called["count"]
+    saved_oa = svc.search_and_verify("stand up paddle pacing", sources="openalex")
+    assert arxiv_called["count"] == before
+    assert len(saved_oa) == 1
     svc.close()

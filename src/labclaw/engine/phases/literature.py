@@ -38,10 +38,13 @@ def build_literature_phase(
         def _tool_search(args: dict[str, Any]) -> dict[str, Any]:
             query = str(args.get("query") or run_state["goal"])
             limit = int(args.get("limit") or k)
+            raw_sources = str(args.get("sources") or "both").strip().lower()
+            sources = raw_sources if raw_sources in {"both", "openalex", "arxiv"} else "both"
             saved = lit_service.search_and_verify(
                 query,
                 limit_per_source=max(limit, 5),
                 verify_limit=max(limit * 2, 8),
+                sources=sources,
             )
             verified = [
                 {
@@ -107,12 +110,21 @@ def build_literature_phase(
 
         registry.register(
             name="search_papers",
-            description="Search OpenAlex and arXiv, deduplicate, and live-verify DOIs/arXiv IDs.",
+            description=(
+                "Search OpenAlex and/or arXiv, filter off-topic hits by domain relevance, "
+                "and live-verify DOIs/arXiv IDs. Use sources='openalex' for non-CS/non-physics "
+                "fields (sports science, medicine, biology, economics, psychology); use 'both' for CS/AI/math/physics."
+            ),
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "Academic search query"},
+                    "query": {"type": "string", "description": "Concise English academic search query with domain keywords"},
                     "limit": {"type": "integer", "description": "Max verified papers to target"},
+                    "sources": {
+                        "type": "string",
+                        "enum": ["both", "openalex", "arxiv"],
+                        "description": "Literature sources to query (default 'both'; prefer 'openalex' for non-CS/physics fields)",
+                    },
                 },
                 "required": ["query"],
             },
@@ -163,7 +175,9 @@ def build_literature_phase(
         system_prompt = (
             "You are a rigorous AI scientific literature researcher.\n"
             "Workflow:\n"
-            "1. Call `search_papers` to discover and live-verify papers from OpenAlex & arXiv.\n"
+            "1. Call `search_papers` with concise English domain-specific queries to discover and live-verify papers. "
+            "For non-CS/non-physics topics (sports science, medicine, biology, social sciences, economics), pass `sources='openalex'` "
+            "to avoid off-topic physics/CS noise from arXiv; for CS/AI/math/physics, pass `sources='both'`.\n"
             f"2. For up to {k} most relevant verified papers, call `read_fulltext` (arXiv HTML / PDF) to inspect tables & formulas.\n"
             "3. Call `record_claim` with exact verbatim `evidence_snippet` quotes for every concrete metric or claim you rely on.\n"
             "4. Call `save_paper_note` for key papers, then output a concise synthesis citing ONLY verified [@paper_id] keys.\n"

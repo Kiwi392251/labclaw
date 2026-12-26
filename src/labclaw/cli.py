@@ -210,6 +210,11 @@ def cmd_init(
 def cmd_lit(
     query: str = typer.Argument(..., help="Literature search query or research topic."),
     top_k: int | None = typer.Option(None, "--top-k", "-k", help="Top-K papers to fetch full text for."),
+    source: str = typer.Option(
+        "both",
+        "--source",
+        help="Literature source: both, openalex (best for non-CS/physics fields), or arxiv.",
+    ),
     max_budget: float | None = typer.Option(None, "--max-budget", help="Hard USD budget cap."),
     no_llm: bool = typer.Option(
         False,
@@ -220,6 +225,10 @@ def cmd_lit(
     """Search OpenAlex & arXiv, live-verify DOIs/arXiv IDs, and fetch Top-K HTML/PDF full text."""
     paths, cfg = _require_workspace()
     k = top_k or cfg.literature.default_top_k
+    chosen_source = source.strip().lower()
+    if chosen_source not in {"both", "openalex", "arxiv"}:
+        print_error(f"Invalid --source '{source}'. Choose one of: both, openalex, arxiv.")
+        raise typer.Exit(1)
 
     with Database(paths.db_path) as db:
         repo = Repository(db)
@@ -231,6 +240,7 @@ def cmd_lit(
                     query,
                     limit_per_source=max(k, 5),
                     verify_limit=max(k * 2, 6),
+                    sources=chosen_source,
                     on_progress=lambda msg: console.print(f"  [dim]• {msg}[/dim]"),
                 )
                 verified = [
