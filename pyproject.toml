@@ -1,0 +1,71 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "labclaw"
+version = "0.1.0"
+description = "Lightweight, open-source, BYOK AI research agent CLI with SQLite resumability, DOI/evidence anti-hallucination, local/SSH execution, and weekly academic PPTX generation."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Tony Hu" },
+]
+keywords = ["ai", "research", "agent", "cli", "arxiv", "openalex", "pptx", "ssh", "byok"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = [
+    "httpx>=0.27.0",
+    "pillow>=10.4.0",
+    "pydantic>=2.10.0",
+    "pypdf>=5.0.0",
+    "python-pptx>=1.0.2",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+]
+
+[project.scripts]
+labclaw = "labclaw.cli:app"
+
+[project.urls]
+Homepage = "https://github.com/Kiwi392251/labclaw"
+Repository = "https://github.com/Kiwi392251/labclaw"
+Issues = "https://github.com/Kiwi392251/labclaw/issues"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/labclaw"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["B008", "E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

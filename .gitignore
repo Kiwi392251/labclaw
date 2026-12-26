@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# labclaw runtime artifacts (keep config.toml if you want team sharing)
+.labclaw/state.db
+.labclaw/state.db-wal
+.labclaw/state.db-shm
+.labclaw/venv/
+.labclaw/logs/
+papers/pdfs/
+.env

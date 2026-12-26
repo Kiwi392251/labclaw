@@ -1,0 +1,54 @@
+# labclaw project configuration example
+# Copy to .labclaw/config.toml (never put raw API keys in this file!)
+
+project_name = "Sparse Attention Study"
+default_max_budget_usd = 2.0
+default_max_steps = 40
+
+[strong_model]
+# provider: "openai_compat" (OpenAI, DeepSeek, OpenRouter, Gemini compat, Qwen, Ollama, vLLM)
+#           or "anthropic" (Claude native Messages API)
+provider = "openai_compat"
+model = "deepseek-chat"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_seconds = 120.0
+max_retries = 3
+
+# Optional cheaper/faster model for abstract screening & failure classification.
+# Omit this section to reuse strong_model everywhere.
+# [fast_model]
+# provider = "openai_compat"
+# model = "gpt-4o-mini"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+
+# Optional custom token pricing (USD per 1M tokens) to override built-in price table.
+# [pricing_overrides."my-custom-model"]
+# input_per_1m = 0.5
+# output_per_1m = 1.5
+# cached_input_per_1m = 0.1
+
+[literature]
+# Providing your email puts OpenAlex requests in the faster polite pool.
+openalex_mailto = "researcher@university.edu"
+default_top_k = 5
+max_fulltext_chars = 24000
+require_verified_citations = true
+
+[execution]
+# Leave python_bin commented to auto-use project .labclaw/venv (or current Python).
+# python_bin = "/path/to/conda/envs/research/bin/python"
+timeout_seconds = 300
+auto_approve = false
+# Optional SSH host alias from ~/.ssh/config (supports ProxyJump / ssh-agent).
+# default_ssh_host = "lab-gpu"
+remote_base_dir = "~/.labclaw_jobs"
+ssh_poll_interval_seconds = 10
+
+[ppt]
+default_days = 7
+default_lang = "zh"
+author = "Researcher"
+lab_name = "AI Systems Lab"
+# template_path = "templates/lab_master.pptx"
