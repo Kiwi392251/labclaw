@@ -47,6 +47,26 @@ def print_budget_pause(run_id: str, spent_usd: float, max_budget_usd: float) -> 
     )
 
 
+def print_step_pause(
+    run_id: str, current_phase: str, current_step: int, max_steps: int, spent_usd: float
+) -> None:
+    suggested = max(max_steps + 20, current_step + 20)
+    console.print(
+        Panel(
+            f"[bold yellow]Step Limit Reached[/bold yellow]\n"
+            f"Run: [cyan]{run_id}[/cyan] (phase: [bold]{current_phase}[/bold])\n"
+            f"Steps: [bold]{current_step} / {max_steps}[/bold] | Spent: [bold]${spent_usd:.4f}[/bold]\n\n"
+            f"All completed steps and verified artifacts remain saved in SQLite.\n"
+            f"Option 1 — Grant more steps and continue this phase:\n"
+            f"  [bold green]labclaw resume {run_id} --max-steps {suggested}[/bold green]\n"
+            f"Option 2 — Skip '{current_phase}' and proceed straight to analyze/PPT:\n"
+            f"  [bold cyan]labclaw resume {run_id} --skip-phase[/bold cyan]",
+            border_style="yellow",
+            title="PAUSED_STEPS",
+        )
+    )
+
+
 def print_network_pause(run_id: str, reason: str, waiting_remote: bool = False) -> None:
     title = "WAITING_REMOTE" if waiting_remote else "PAUSED_NETWORK"
     extra = (
@@ -83,6 +103,7 @@ def render_runs_table(runs: list[dict[str, Any]]) -> Table:
         "running": "blue",
         "waiting_remote": "cyan",
         "paused_budget": "yellow",
+        "paused_steps": "yellow",
         "paused_network": "yellow",
         "paused_user": "magenta",
         "failed": "red",

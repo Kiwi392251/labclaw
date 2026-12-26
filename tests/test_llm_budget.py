@@ -292,3 +292,167 @@ def test_openai_compat_sse_streaming_reassembles_chunked_tool_calls_and_usage() 
     assert resp.tool_calls[0].arguments == {"x": 42}
     assert resp.usage.prompt_tokens == 150
     assert resp.usage.completion_tokens == 45
+
+
+def test_step_limit_sets_paused_steps_and_resumes_without_deadlock(repo: Repository) -> None:
+    """Regression test: hitting turn/step cap must report `paused_steps` and genuinely resume (no deadlock)."""
+    registry = ToolRegistry()
+    registry.register(
+        name="try_exp",
+        description="fake exp",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda args: {"status": "failed"},
+    )
+
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="Attempt 1",
+                tool_calls=[ToolCall(id="e1", name="try_exp", arguments={})],
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            ),
+            LLMResponse(
+                content="Attempt 2",
+                tool_calls=[ToolCall(id="e2", name="try_exp", arguments={})],
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            ),
+            LLMResponse(
+                content="Converged on resume!",
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            ),
+        ]
+    )
+
+    def exp_phase(run_id: str, run_state: dict) -> dict:
+        loop = ResumableAgentLoop(
+            repo=repo,
+            run_id=run_id,
+            phase="experiment",
+            llm=llm,
+            budget=BudgetGuard(repo, run_id),
+            tools=registry,
+            max_turns=2,
+            graceful_wrap_up=False,
+        )
+        return {"text": loop.run(system_prompt="sys", user_prompt="goal")}
+
+    sm = ResearchStateMachine(repo=repo, phase_handlers={"experiment": exp_phase})
+
+    out1 = sm.start_run(goal="Step pause test", target_phases=["experiment"], max_steps=2)
+    assert out1.status == "paused_steps"  # NOT paused_budget!
+    assert out1.current_step == 2
+    assert out1.max_steps == 2
+
+    # Raising max_steps and resuming MUST grant a fresh turn window and complete (zero deadlock)
+    out2 = sm.resume_run(out1.run_id, new_max_steps=10)
+    assert out2.status == "completed"
+    assert out2.phase_outputs["experiment"]["text"] == "Converged on resume!"
+    assert llm.call_count == 3
+
+
+def test_resume_skip_phase_advances_past_stuck_phase(repo: Repository) -> None:
+    """Regression test: `resume --skip-phase` salvages prior phases and runs analyze cleanly."""
+    registry = ToolRegistry()
+    registry.register(
+        name="loop_tool",
+        description="always loops",
+        parameters={"type": "object", "properties": {}},
+        handler=lambda args: {"ok": False},
+    )
+
+    llm = ScriptedLLM(
+        [
+            LLMResponse(
+                content="Looping",
+                tool_calls=[ToolCall(id="l1", name="loop_tool", arguments={})],
+                usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            )
+        ]
+    )
+
+    def stuck_exp(run_id: str, run_state: dict) -> dict:
+        loop = ResumableAgentLoop(
+            repo=repo,
+            run_id=run_id,
+            phase="experiment",
+            llm=llm,
+            budget=BudgetGuard(repo, run_id),
+            tools=registry,
+            max_turns=1,
+            graceful_wrap_up=False,
+        )
+        return {"text": loop.run(system_prompt="sys", user_prompt="goal")}
+
+    analyze_called = {"ok": False}
+
+    def analyze_phase(run_id: str, run_state: dict) -> dict:
+        analyze_called["ok"] = True
+        return {"report": "salvaged"}
+
+    sm = ResearchStateMachine(
+        repo=repo,
+        phase_handlers={"experiment": stuck_exp, "analyze": analyze_phase},
+    )
+    out1 = sm.start_run(goal="Skip test", target_phases=["experiment", "analyze"], max_steps=10)
+    assert out1.status == "paused_steps"
+
+    out2 = sm.resume_run(out1.run_id, skip_phase=True)
+    assert out2.status == "completed"
+    assert analyze_called["ok"] is True
+
+
+def test_graceful_wrap_up_forces_clean_summary_on_final_turn(repo: Repository) -> None:
+    """When graceful_wrap_up=True, the final turn disables tools so the phase concludes cleanly."""
+    seen_tools: list[bool] = []
+
+    class ToolSpyLLM:
+        provider = "openai_compat"
+        model = "gpt-4o-mini"
+
+        def __init__(self) -> None:
+            self.n = 0
+
+        def complete(self, messages, *, tools=None, json_mode=False) -> LLMResponse:
+            self.n += 1
+            seen_tools.append(bool(tools))
+            if self.n < 3:
+                return LLMResponse(
+                    content=f"Retry {self.n}",
+                    tool_calls=[ToolCall(id=f"r{self.n}", name="t", arguments={})],
+                    usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
+                    model="gpt-4o-mini",
+                    provider="openai_compat",
+                )
+            return LLMResponse(
+                content="Wrapped up honestly with logged failures.",
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            )
+
+    registry = ToolRegistry()
+    registry.register(name="t", description="t", parameters={"type": "object"}, handler=lambda a: {"ok": False})
+    run = repo.create_run(goal="Wrap up", target_phases=["experiment"], max_steps=10)
+    loop = ResumableAgentLoop(
+        repo=repo,
+        run_id=run["run_id"],
+        phase="experiment",
+        llm=ToolSpyLLM(),
+        budget=BudgetGuard(repo, run["run_id"]),
+        tools=registry,
+        max_turns=3,
+        graceful_wrap_up=True,
+    )
+    final = loop.run(system_prompt="sys", user_prompt="go")
+    assert "Wrapped up honestly" in final
+    assert seen_tools == [True, True, False]  # Final turn explicitly passed tools=None!

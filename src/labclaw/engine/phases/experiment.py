@@ -28,8 +28,20 @@ def build_experiment_phase(
     def _handle(run_id: str, run_state: dict[str, Any]) -> dict[str, Any]:
         target = str(run_state.get("execution_target") or "local")
         registry = ToolRegistry()
+        attempts = {"count": 0}
+        max_script_attempts = 4
 
         def _tool_run_experiment(args: dict[str, Any]) -> dict[str, Any]:
+            if attempts["count"] >= max_script_attempts:
+                return {
+                    "ok": False,
+                    "retry_limit_reached": True,
+                    "error": (
+                        f"Reached maximum {max_script_attempts} experiment attempts in this session. "
+                        "Stop retrying and write your final summary covering observed metrics and logged failures."
+                    ),
+                }
+            attempts["count"] += 1
             title = str(args.get("title") or "Experiment")
             hypothesis = args.get("hypothesis")
             script_content = str(args.get("script_content") or "")

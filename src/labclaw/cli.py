@@ -34,6 +34,7 @@ from labclaw.ui import (
     print_budget_pause,
     print_error,
     print_network_pause,
+    print_step_pause,
     print_success,
     print_warning,
     render_failures_table,
@@ -82,6 +83,15 @@ def _render_outcome(outcome: RunOutcome) -> None:
     if outcome.status == "paused_budget":
         print_budget_pause(outcome.run_id, outcome.spent_usd, outcome.max_budget_usd)
         raise typer.Exit(2)
+    if outcome.status == "paused_steps":
+        print_step_pause(
+            outcome.run_id,
+            outcome.current_phase,
+            outcome.current_step,
+            outcome.max_steps,
+            outcome.spent_usd,
+        )
+        raise typer.Exit(4)
     if outcome.status in {"paused_network", "waiting_remote"}:
         print_network_pause(
             outcome.run_id,
@@ -487,11 +497,16 @@ def cmd_resume(
     ),
     max_steps: int | None = typer.Option(None, "--max-steps", help="Raise step ceiling before resuming."),
     retry_failed: bool = typer.Option(False, "--retry-failed", help="Allow resuming a run in `failed` state."),
+    skip_phase: bool = typer.Option(
+        False,
+        "--skip-phase",
+        help="Skip the current stuck phase and advance directly to the next phase (e.g. analyze -> ppt).",
+    ),
     auto_approve: bool = typer.Option(
         False, "--auto-approve", "-y", help="Approve CONFIRM-level actions without interactive prompts."
     ),
 ) -> None:
-    """Resume from lid-close sleep, network drop, detached SSH job, or budget pause with zero waste."""
+    """Resume from lid-close sleep, network drop, detached SSH job, budget pause, or step limit."""
     paths, cfg = _require_workspace()
     with Database(paths.db_path) as db:
         repo = Repository(db)
@@ -509,6 +524,7 @@ def cmd_resume(
                 new_max_budget_usd=max_budget,
                 new_max_steps=max_steps,
                 retry_failed=retry_failed,
+                skip_phase=skip_phase,
             )
         except (LabClawError, ValueError) as exc:
             print_error(str(exc))

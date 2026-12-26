@@ -32,6 +32,7 @@ class ResumableAgentLoop:
         budget: BudgetGuard,
         tools: ToolRegistry,
         max_turns: int = 12,
+        graceful_wrap_up: bool = True,
         on_event: Callable[[str, dict], None] | None = None,
     ) -> None:
         self.repo = repo
@@ -41,6 +42,7 @@ class ResumableAgentLoop:
         self.budget = budget
         self.tools = tools
         self.max_turns = max_turns
+        self.graceful_wrap_up = graceful_wrap_up
         self.on_event = on_event
 
     def _emit(self, event: str, data: dict) -> None:
@@ -168,12 +170,33 @@ class ResumableAgentLoop:
             return messages[-1].content
 
         tool_defs = self.tools.definitions()
-        assistant_turns = sum(1 for m in messages if m.role == "assistant")
+        total_assistant_turns = sum(1 for m in messages if m.role == "assistant")
+        # Track turns per invocation so `labclaw resume --max-steps` ALWAYS gets a fresh turn window
+        # (never deadlocking against cumulative historical messages in SQLite).
+        turns_this_invocation = 0
 
-        while assistant_turns < self.max_turns:
+        while turns_this_invocation < self.max_turns:
             self.budget.preflight_check(self.llm.model, messages)
 
-            turn_idx = assistant_turns + 1
+            is_wrap_up_turn = (
+                self.graceful_wrap_up
+                and self.max_turns >= 2
+                and turns_this_invocation == self.max_turns - 1
+                and bool(tool_defs)
+            )
+            if is_wrap_up_turn:
+                wrap_msg = Message(
+                    role="user",
+                    content=(
+                        "[labclaw system notice] You have reached the final turn for this phase. "
+                        "Do NOT call any more tools. Concisely summarize all verified results, "
+                        "observed metrics, and recorded failures so the workflow can advance cleanly."
+                    ),
+                )
+                self._persist_message(wrap_msg)
+                messages.append(wrap_msg)
+
+            turn_idx = total_assistant_turns + 1
             step = self.repo.start_step(
                 run_id=self.run_id,
                 phase=self.phase,
@@ -183,7 +206,8 @@ class ResumableAgentLoop:
             )
             t0 = time.monotonic()
             try:
-                response = self.llm.complete(messages, tools=tool_defs or None)
+                active_tools = None if is_wrap_up_turn else (tool_defs or None)
+                response = self.llm.complete(messages, tools=active_tools)
             except NetworkInterruptedError as exc:
                 self.repo.fail_step(step["step_id"], str(exc), interrupted=True)
                 raise
@@ -196,13 +220,14 @@ class ResumableAgentLoop:
             assistant_msg = Message(
                 role="assistant",
                 content=response.content,
-                tool_calls=response.tool_calls,
+                tool_calls=[] if is_wrap_up_turn else response.tool_calls,
             )
             # Commit assistant message & step BEFORE post-flight budget exception can fire,
             # guaranteeing zero wasted spend on resume!
             self._persist_message(assistant_msg, step_id=step["step_id"])
             messages.append(assistant_msg)
-            assistant_turns += 1
+            total_assistant_turns += 1
+            turns_this_invocation += 1
             self.repo.increment_run_step(self.run_id)
 
             try:
@@ -218,7 +243,7 @@ class ResumableAgentLoop:
                     step["step_id"],
                     output_data={
                         "content": response.content,
-                        "tool_calls": [tc.model_dump() for tc in response.tool_calls],
+                        "tool_calls": [tc.model_dump() for tc in assistant_msg.tool_calls],
                     },
                     prompt_tokens=response.usage.prompt_tokens,
                     completion_tokens=response.usage.completion_tokens,
@@ -230,7 +255,7 @@ class ResumableAgentLoop:
                 step["step_id"],
                 output_data={
                     "content": response.content,
-                    "tool_calls": [tc.model_dump() for tc in response.tool_calls],
+                    "tool_calls": [tc.model_dump() for tc in assistant_msg.tool_calls],
                 },
                 prompt_tokens=response.usage.prompt_tokens,
                 completion_tokens=response.usage.completion_tokens,
@@ -244,12 +269,12 @@ class ResumableAgentLoop:
                     "turn": turn_idx,
                     "cost_usd": call_cost,
                     "spent_usd": total_spent,
-                    "tool_calls": len(response.tool_calls),
+                    "tool_calls": len(assistant_msg.tool_calls),
                 },
             )
 
-            if response.tool_calls:
-                self._execute_tool_calls(response.tool_calls, messages)
+            if assistant_msg.tool_calls:
+                self._execute_tool_calls(assistant_msg.tool_calls, messages)
                 continue
 
             # Final assistant turn reached; checkpoint phase completion
@@ -265,4 +290,7 @@ class ResumableAgentLoop:
             )
             return response.content
 
-        raise StepLimitExceededError(self.run_id, assistant_turns, self.max_turns)
+        run_row = self.repo.get_run(self.run_id)
+        cur_step = int(run_row["current_step"]) if run_row else total_assistant_turns
+        max_st = int(run_row["max_steps"]) if run_row else self.max_turns
+        raise StepLimitExceededError(self.run_id, cur_step, max_st)

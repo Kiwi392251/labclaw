@@ -28,6 +28,8 @@ class RunOutcome:
     max_budget_usd: float
     phase_outputs: dict[str, Any]
     message: str = ""
+    current_step: int = 0
+    max_steps: int = 40
 
 
 class ResearchStateMachine:
@@ -71,6 +73,7 @@ class ResearchStateMachine:
         new_max_budget_usd: float | None = None,
         new_max_steps: int | None = None,
         retry_failed: bool = False,
+        skip_phase: bool = False,
     ) -> RunOutcome:
         run = (
             self.repo.get_run(run_id)
@@ -88,12 +91,14 @@ class ResearchStateMachine:
                 current_phase=run["current_phase"],
                 spent_usd=float(run["spent_usd"]),
                 max_budget_usd=float(run["max_budget_usd"]),
+                current_step=int(run["current_step"]),
+                max_steps=int(run["max_steps"]),
                 phase_outputs={},
                 message="Run already completed.",
             )
-        if run["status"] == "failed" and not retry_failed:
+        if run["status"] == "failed" and not retry_failed and not skip_phase:
             raise ValueError(
-                f"Run {run['run_id']} is in 'failed' state. Pass retry_failed=True (--retry-failed) to retry."
+                f"Run {run['run_id']} is in 'failed' state. Pass retry_failed=True (--retry-failed) or --skip-phase."
             )
         if new_max_budget_usd is not None or new_max_steps is not None:
             self.repo.raise_run_budget(
@@ -101,6 +106,30 @@ class ResearchStateMachine:
                 max_budget_usd=new_max_budget_usd,
                 max_steps=new_max_steps,
             )
+        if skip_phase:
+            phases: list[str] = list(run["target_phases"])
+            cur = str(run["current_phase"])
+            if cur in phases:
+                next_idx = phases.index(cur) + 1
+                if next_idx < len(phases):
+                    self.repo.update_run_status(
+                        run["run_id"], status="running", current_phase=phases[next_idx]
+                    )
+                else:
+                    self.repo.update_run_status(run["run_id"], status="completed")
+                    fin = self.repo.get_run(run["run_id"])
+                    assert fin is not None
+                    return RunOutcome(
+                        run_id=fin["run_id"],
+                        status="completed",
+                        current_phase=fin["current_phase"],
+                        spent_usd=float(fin["spent_usd"]),
+                        max_budget_usd=float(fin["max_budget_usd"]),
+                        current_step=int(fin["current_step"]),
+                        max_steps=int(fin["max_steps"]),
+                        phase_outputs={},
+                        message=f"Skipped final phase '{cur}'; run marked completed.",
+                    )
         return self._drive(run["run_id"])
 
     def _drive(self, run_id: str) -> RunOutcome:
@@ -143,11 +172,13 @@ class ResearchStateMachine:
                 current_phase=final_run["current_phase"],
                 spent_usd=float(final_run["spent_usd"]),
                 max_budget_usd=float(final_run["max_budget_usd"]),
+                current_step=int(final_run["current_step"]),
+                max_steps=int(final_run["max_steps"]),
                 phase_outputs=outputs,
                 message="All target phases completed.",
             )
 
-        except (BudgetExceededError, StepLimitExceededError) as exc:
+        except BudgetExceededError as exc:
             self.repo.update_run_status(run_id, status="paused_budget")
             cur = self.repo.get_run(run_id)
             assert cur is not None
@@ -157,6 +188,23 @@ class ResearchStateMachine:
                 current_phase=cur["current_phase"],
                 spent_usd=float(cur["spent_usd"]),
                 max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
+                phase_outputs=outputs,
+                message=str(exc),
+            )
+        except StepLimitExceededError as exc:
+            self.repo.update_run_status(run_id, status="paused_steps")
+            cur = self.repo.get_run(run_id)
+            assert cur is not None
+            return RunOutcome(
+                run_id=run_id,
+                status="paused_steps",
+                current_phase=cur["current_phase"],
+                spent_usd=float(cur["spent_usd"]),
+                max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
                 phase_outputs=outputs,
                 message=str(exc),
             )
@@ -170,6 +218,8 @@ class ResearchStateMachine:
                 current_phase=cur["current_phase"],
                 spent_usd=float(cur["spent_usd"]),
                 max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
                 phase_outputs=outputs,
                 message=str(exc),
             )
@@ -183,6 +233,8 @@ class ResearchStateMachine:
                 current_phase=cur["current_phase"],
                 spent_usd=float(cur["spent_usd"]),
                 max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
                 phase_outputs=outputs,
                 message=str(exc),
             )
@@ -196,6 +248,8 @@ class ResearchStateMachine:
                 current_phase=cur["current_phase"],
                 spent_usd=float(cur["spent_usd"]),
                 max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
                 phase_outputs=outputs,
                 message="Paused by user interrupt (Ctrl+C).",
             )
@@ -215,6 +269,8 @@ class ResearchStateMachine:
                 current_phase=cur["current_phase"],
                 spent_usd=float(cur["spent_usd"]),
                 max_budget_usd=float(cur["max_budget_usd"]),
+                current_step=int(cur["current_step"]),
+                max_steps=int(cur["max_steps"]),
                 phase_outputs=outputs,
                 message=str(exc),
             )

@@ -85,7 +85,7 @@ class Repository:
                 SELECT * FROM runs
                 WHERE status IN (
                     'pending', 'running', 'waiting_remote',
-                    'paused_budget', 'paused_network', 'paused_user', 'failed'
+                    'paused_budget', 'paused_steps', 'paused_network', 'paused_user', 'failed'
                 )
                 ORDER BY updated_at DESC, rowid DESC LIMIT 1;
                 """
