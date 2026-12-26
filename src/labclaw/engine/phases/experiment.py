@@ -27,9 +27,38 @@ def build_experiment_phase(
 ) -> PhaseHandler:
     def _handle(run_id: str, run_state: dict[str, Any]) -> dict[str, Any]:
         target = str(run_state.get("execution_target") or "local")
+        is_ssh = target.startswith("ssh:")
         registry = ToolRegistry()
         attempts = {"count": 0}
         max_script_attempts = 4
+        install_calls = {"count": 0}
+        max_install_calls = 2
+
+        def _tool_install_packages(args: dict[str, Any]) -> dict[str, Any]:
+            if is_ssh:
+                return {
+                    "ok": False,
+                    "error": (
+                        "Remote SSH package installation is disabled for safety; "
+                        "use packages pre-installed on the remote host or pure Python."
+                    ),
+                }
+            if install_calls["count"] >= max_install_calls:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Reached maximum {max_install_calls} package installation attempts in this phase. "
+                        "Proceed with currently available packages or pure Python."
+                    ),
+                }
+            raw_packages = args.get("packages")
+            if not isinstance(raw_packages, list) or not raw_packages:
+                return {
+                    "ok": False,
+                    "error": "Provide a non-empty list of PyPI package names, e.g. ['numpy', 'matplotlib'].",
+                }
+            install_calls["count"] += 1
+            return local_executor.install_packages([str(p) for p in raw_packages])
 
         def _tool_run_experiment(args: dict[str, Any]) -> dict[str, Any]:
             if attempts["count"] >= max_script_attempts:
@@ -105,6 +134,29 @@ def build_experiment_phase(
                 )
             return {"ok": True, "failure_id": fid}
 
+        if not is_ssh:
+            registry.register(
+                name="install_packages",
+                description=(
+                    "Install standard PyPI Python packages (e.g. ['numpy', 'matplotlib', 'scipy']) "
+                    "into the isolated project `.labclaw/venv` via `uv pip install` / `pip install`. "
+                    "Call at most once before `run_experiment` if required packages are missing. "
+                    "Only standard PyPI package names are allowed (no URLs, paths, or flags)."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "packages": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "PyPI package specs to install, e.g. ['numpy', 'matplotlib'].",
+                        }
+                    },
+                    "required": ["packages"],
+                },
+                handler=_tool_install_packages,
+            )
+
         registry.register(
             name="run_experiment",
             description=(
@@ -152,19 +204,40 @@ def build_experiment_phase(
         if plan_step and isinstance(plan_step.get("output"), dict):
             plan_context = f"\n\nApproved Plan:\n{plan_step['output'].get('final_content', '')[:3000]}"
 
+        env_context = ""
+        if not is_ssh:
+            pkg_status = local_executor.probe_available_packages()
+            installed_pkgs = [name for name, present in pkg_status.items() if present]
+            missing_pkgs = [name for name, present in pkg_status.items() if not present]
+            env_context = (
+                "\nLocal Python pre-flight packages: "
+                f"installed={installed_pkgs or ['stdlib-only']}, missing={missing_pkgs}."
+            )
+
+        install_rule = (
+            "1. Check the pre-flight package list below before writing code. If you need missing "
+            "scientific libraries (e.g. `numpy`, `matplotlib`, `scipy`) locally, call `install_packages` "
+            "ONCE before `run_experiment` (they install into the isolated project `.labclaw/venv`). "
+            "If installation fails or is not approved, fall back immediately to pure Python + `PIL` (Pillow) "
+            "or stdlib without retrying broken imports.\n"
+            if not is_ssh
+            else "1. Use packages already available on the remote SSH host or pure Python standard library.\n"
+        )
+
         system_prompt = (
             "You are an autonomous computational researcher executing experiments cleanly and honestly.\n"
             "Rules:\n"
-            "1. Write concise, self-contained Python scripts (~60-120 lines) that save JSON metrics to "
+            f"{install_rule}"
+            "2. Write concise, self-contained Python scripts (~60-120 lines) that save JSON metrics to "
             "`os.environ['LABCLAW_METRICS_PATH']` and raster `.png` plots to `os.environ['LABCLAW_EXP_DIR'] + '/artifacts/'` "
-            "(Note: `PIL` / Pillow is pre-installed for `.png` rendering if `matplotlib` is unavailable; prefer `.png` over `.svg` so figures embed in `.pptx`).\n"
-            "2. If an experiment fails, analyze stderr, call `record_failure_lesson` with root_cause & lesson_learned, "
-            "then fix and retry (up to 3 attempts).\n"
-            "3. Never fabricate metrics; report exact observed numbers from `run_experiment`."
+            "(prefer `.png` over `.svg` so figures embed cleanly in `.pptx`).\n"
+            "3. If an experiment fails, analyze stderr, call `record_failure_lesson` with root_cause & lesson_learned, "
+            "then fix and retry (up to 4 attempts total).\n"
+            "4. Never fabricate metrics; report exact observed numbers from `run_experiment`."
         )
         user_prompt = (
             f"Research goal: {run_state['goal']}\n"
-            f"Execution target: {target}{plan_context}\n"
+            f"Execution target: {target}{env_context}{plan_context}\n"
             "Execute the experiment and summarize observed metrics, artifacts, and any failures."
         )
 

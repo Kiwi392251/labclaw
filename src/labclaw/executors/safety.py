@@ -23,7 +23,10 @@ _BLOCKED_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _CONFIRM_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(pip|pip3|uv\s+pip|uv\s+add|conda|mamba|brew|apt-get|yum)\s+install\b"), "Installing packages modifies the environment and requires confirmation."),
+    (
+        re.compile(r"\b(pip|pip3|uv['\"]?\s+pip|uv['\"]?\s+add|conda|mamba|brew|apt-get|yum)\s+install\b"),
+        "Installing packages modifies the environment and requires confirmation.",
+    ),
     (re.compile(r"\b(curl|wget|git\s+push|git\s+reset\s+--hard)\b"), "Network transfer or repository mutation requires confirmation."),
 ]
 

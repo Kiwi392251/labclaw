@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from labclaw.config import ExecutionConfig, WorkspacePaths
 from labclaw.db.repository import Repository, new_id
+from labclaw.errors import SafetyBlockedError
 from labclaw.executors.base import (
     ExecutionResult,
     classify_failure,
@@ -19,6 +23,62 @@ from labclaw.executors.base import (
     load_metrics_json,
 )
 from labclaw.executors.safety import SafetyDecision, enforce_safety, evaluate_command_safety
+
+DEFAULT_PROBE_PACKAGES: tuple[str, ...] = (
+    "numpy",
+    "matplotlib",
+    "scipy",
+    "pandas",
+    "PIL",
+    "sklearn",
+    "torch",
+)
+
+MAX_PACKAGES_PER_INSTALL = 10
+
+# Strict allowlist for PyPI package specifiers (name, optional [extras], optional PEP-440 version bounds).
+# Rejects flags (-...), URLs (http/git+), local paths (/, \), shell metacharacters, and whitespace.
+SAFE_PACKAGE_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,100}"
+    r"(?:\[[A-Za-z0-9,._-]+\])?"
+    r"(?:(?:==|!=|<=|>=|~=|<|>)[A-Za-z0-9.*+_-]+"
+    r"(?:,(?:==|!=|<=|>=|~=|<|>)[A-Za-z0-9.*+_-]+)*)?$"
+)
+
+
+def validate_package_specs(packages: list[str]) -> list[str]:
+    """Validate PyPI package specs strictly; raise SafetyBlockedError(BLOCKED) on unsafe input."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in packages:
+        spec = str(raw).strip()
+        if not spec or ".." in spec or not SAFE_PACKAGE_SPEC_RE.match(spec):
+            raise SafetyBlockedError(
+                command=f"install_packages({spec!r})",
+                reason=(
+                    f"Unsafe or unsupported package specifier {spec!r}. "
+                    "Only standard PyPI package names (with optional version bounds) are allowed; "
+                    "flags, URLs, local paths, and shell characters are blocked."
+                ),
+                level="BLOCKED",
+            )
+        key = spec.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(spec)
+    if not cleaned:
+        raise SafetyBlockedError(
+            command="install_packages([])",
+            reason="At least one valid PyPI package name is required.",
+            level="BLOCKED",
+        )
+    if len(cleaned) > MAX_PACKAGES_PER_INSTALL:
+        raise SafetyBlockedError(
+            command=f"install_packages({len(cleaned)} packages)",
+            reason=f"Too many packages requested in a single call (max {MAX_PACKAGES_PER_INSTALL}).",
+            level="BLOCKED",
+        )
+    return cleaned
 
 
 class LocalVenvExecutor:
@@ -73,6 +133,136 @@ class LocalVenvExecutor:
                 return str(venv_win)
 
         return sys.executable
+
+    def _has_project_venv(self) -> bool:
+        return (self.paths.venv_dir / "bin" / "python").is_file() or (
+            self.paths.venv_dir / "Scripts" / "python.exe"
+        ).is_file()
+
+    def _planned_install_python(self) -> str:
+        """Compute target Python path for package install without creating `.labclaw/venv` prematurely."""
+        if self.config.python_bin:
+            return self.config.python_bin
+        venv_unix = self.paths.venv_dir / "bin" / "python"
+        venv_win = self.paths.venv_dir / "Scripts" / "python.exe"
+        if venv_unix.is_file():
+            return str(venv_unix)
+        if venv_win.is_file():
+            return str(venv_win)
+        return str(venv_win if os.name == "nt" else venv_unix)
+
+    def probe_available_packages(
+        self,
+        candidates: tuple[str, ...] = DEFAULT_PROBE_PACKAGES,
+    ) -> dict[str, bool]:
+        """Fast pre-flight check of which scientific Python modules are importable in the active interpreter."""
+        python_exe = self.resolve_python(create_venv=False)
+        probe_code = (
+            "import importlib.util, json, sys; "
+            "names = sys.argv[1:]; "
+            "print(json.dumps({n: importlib.util.find_spec(n) is not None for n in names}))"
+        )
+        try:
+            proc = subprocess.run(
+                [python_exe, "-c", probe_code, *candidates],
+                cwd=str(self.paths.root),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+                if isinstance(parsed, dict):
+                    return {name: bool(parsed.get(name, False)) for name in candidates}
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            pass
+        return {name: False for name in candidates}
+
+    def install_packages(
+        self,
+        packages: list[str],
+        *,
+        timeout_seconds: int = 180,
+    ) -> dict[str, Any]:
+        """Safely install PyPI packages into the isolated project `.labclaw/venv` (never shell=True)."""
+        validated = validate_package_specs(packages)
+        uv_bin = shutil.which("uv")
+        planned_py = self._planned_install_python()
+
+        def _build_cmd(target_py: str) -> list[str]:
+            if uv_bin:
+                return [uv_bin, "pip", "install", "--python", target_py, *validated]
+            return [target_py, "-m", "pip", "install", *validated]
+
+        preview_cmd = _build_cmd(planned_py)
+        decision = evaluate_command_safety(
+            preview_cmd,
+            workspace_root=self.paths.root,
+            workdir=self.paths.root,
+            is_ssh=False,
+        )
+        enforce_safety(decision, auto_approve=self.auto_approve, confirmer=self.confirmer)
+
+        # Only bootstrap `.labclaw/venv` after confirmation passes so rejected calls leave zero side effects.
+        venv_existed_before = self._has_project_venv()
+        try:
+            python_exe = self.resolve_python(create_venv=True)
+        except (OSError, subprocess.SubprocessError) as exc:
+            if not venv_existed_before and not self.config.python_bin:
+                shutil.rmtree(self.paths.venv_dir, ignore_errors=True)
+            return {
+                "ok": False,
+                "packages": validated,
+                "error": f"Failed to initialize isolated project venv: {exc}",
+                "available_packages": self.probe_available_packages(),
+            }
+
+        cmd = _build_cmd(python_exe)
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(self.paths.root),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+            )
+            ok = proc.returncode == 0
+            exit_code = proc.returncode
+            stdout = proc.stdout
+            stderr = proc.stderr
+        except subprocess.TimeoutExpired as exc:
+            ok = False
+            exit_code = 124
+            stdout = (
+                (exc.stdout or "")
+                if isinstance(exc.stdout, str)
+                else (exc.stdout or b"").decode(errors="replace")
+            )
+            stderr = (
+                (exc.stderr or "")
+                if isinstance(exc.stderr, str)
+                else (exc.stderr or b"").decode(errors="replace")
+            )
+            stderr = f"{stderr}\n[labclaw] Package installation timed out after {timeout_seconds}s.".strip()
+        except OSError as exc:
+            ok = False
+            exit_code = 1
+            stdout = ""
+            stderr = str(exc)
+
+        if not ok and not venv_existed_before and not self.config.python_bin:
+            # Roll back freshly-created empty venv so fallback execution keeps access to labclaw's Python (e.g. PIL).
+            shutil.rmtree(self.paths.venv_dir, ignore_errors=True)
+
+        return {
+            "ok": ok,
+            "exit_code": exit_code,
+            "python": python_exe if ok else self.resolve_python(create_venv=False),
+            "installed": validated if ok else [],
+            "stdout_tail": stdout[-1000:],
+            "stderr_tail": stderr[-1000:],
+            "available_packages": self.probe_available_packages(),
+        }
 
     def run_script(
         self,
