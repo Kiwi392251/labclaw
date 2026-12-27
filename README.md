@@ -3,10 +3,12 @@
 # `labclaw`
 
 **Turn a Messy Week of Papers, Git Diffs, Experiment Figures & OOM Crashes into a Tutor-Ready 16:9 Group-Meeting `.pptx` in 10 Seconds.**<br>
-*Evidence-First Academic Group-Meeting PPTX & Experiment Post-Mortem Engine — Standalone CLI, Zero-Key Offline Mode, or MCP & Skill for Claude Code / Cursor / Codex / Antigravity.*
+*Evidence-First Academic Group-Meeting PPTX & Experiment Post-Mortem Engine — Standalone CLI, Zero-Key Offline Mode, or MCP & Skill for Claude Code / Cursor / Codex / Antigravity.*<br>
+<sub>把一周散落的论文、Git 代码改动、实验真图与 OOM 崩溃日志，10 秒变成经得起导师拷问的学术组会 `.pptx`（零幻觉引文/指标 + 隔离 `--repo` 实验 + SSH GPU 断线存活）。</sub>
 
+[![PyPI](https://img.shields.io/pypi/v/labclaw.svg)](https://pypi.org/project/labclaw/)
+[![CI](https://github.com/Kiwi392251/labclaw/actions/workflows/ci.yml/badge.svg)](https://github.com/Kiwi392251/labclaw/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-0.3.0-10B981.svg)](pyproject.toml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Zero Docker](https://img.shields.io/badge/Docker-Not%20Required-1B365D.svg)](#no-docker-local--detached-ssh)
 [![Dependencies: 7](https://img.shields.io/badge/runtime%20deps-7%20lightweight%20pkgs-2B6CB0.svg)](pyproject.toml)
@@ -20,15 +22,16 @@
 ### Try It in 3 Seconds — Zero API Keys, Zero Network, Real 16:9 `.pptx` Output
 
 ```bash
-# Install via PyPI (once v0.3.0 release is published):
-pip install labclaw          # or: uvx labclaw demo --lang zh
+# Run immediately with uvx (no clone, no API key):
+uvx labclaw demo --lang zh           # or --lang en
 
-# Or install directly from GitHub without cloning:
-uv tool install git+https://github.com/Kiwi392251/labclaw.git
+# Or install globally from PyPI:
+pip install labclaw
+labclaw demo --lang zh
 
-# Or run from source:
+# Or install from source:
 git clone https://github.com/Kiwi392251/labclaw.git && cd labclaw && uv sync
-uv run labclaw demo --lang zh        # or --lang en
+uv run labclaw demo --lang zh
 ```
 
 `labclaw demo` spins up a realistic miniature research repo (3 Git commits, real metrics, a high-res PNG curve, a CUDA OOM traceback, NaN divergence, and a deliberately retracted BibTeX entry), runs the deterministic evidence scanner + guards, and renders `group_meeting_demo.pptx` in ~2 seconds.
@@ -47,7 +50,7 @@ uv run labclaw demo --lang zh        # or --lang en
 
 Generic slide tools (Gamma, Kimi PPT, or prompting an agent to write slides from scratch) turn a hand-written prompt into pretty marketing slides — and fail miserably in real lab meetings:
 
-| What Goes Wrong on Thursday Night | How `labclaw` v0.2 Solves It |
+| What Goes Wrong on Thursday Night | How `labclaw` Solves It |
 | --- | --- |
 | **80% of the work is digging up files across 4 places** | **Evidence-First Directory Scanner (`labclaw weekly ./your-repo`)**: Point `labclaw` at *any* existing ML/science directory (no `init` required). It automatically mines the past 7 days of **`git log`/`diff`**, **`metrics.json`/CSV tables**, **real high-res PNG/JPG charts**, **OOM/NaN/traceback crash logs**, and **local `.bib`/PDFs**. |
 | **AI fabricates metrics, DOIs, or fake charts in front of your advisor** | **Dual Anti-Hallucination & Full Provenance**: Every citation passes **Crossref + OpenAlex + arXiv** live identity, title-similarity (`>= 0.75`), and **Retraction Guard** checks; every experimental number passes deterministic **Metric Grounding (`metric_guard`)**; every slide's **Speaker Notes** embeds exact file paths, Git commit hashes, DOI links, and verbatim snippets so you can answer advisor follow-ups on the spot. |
@@ -121,7 +124,8 @@ labclaw lit "kv cache compression" --top-k 3 --no-llm --format gbt7714
 # Run inside an EXISTING multi-file Git/PyTorch repo via isolated Git Worktree (your main repo stays 100% untouched!)
 # Archives unified diff to experiments/<exp_id>/changes.patch for one-line `git apply`
 labclaw exp "Test 4-bit KV quant" --repo ./my-pytorch-repo --cmd "python eval.py"
-labclaw run "Optimize KV quantization recall on LongBench" --repo ./my-pytorch-repo --max-budget 0.30 --auto-approve --ppt
+labclaw run "Optimize KV quantization recall on LongBench" \
+  --repo ./my-pytorch-repo --max-budget 0.30 --auto-approve --ppt
 
 # Or full 5-phase autonomous standalone workflow (literature -> plan -> experiment -> analyze -> ppt)
 labclaw run "Compare KV cache retention ratios on synthetic recall & latency" \
@@ -139,7 +143,8 @@ labclaw resume --skip-phase          # skip a stuck phase cleanly to analyze/ppt
 
 ```bash
 labclaw config ssh-test lab-gpu
-labclaw run "Sweep sparse retention ratios on 32k context" --repo ./my-pytorch-repo --ssh lab-gpu --max-budget 1.0 --ppt
+labclaw run "Sweep sparse retention ratios on 32k context" \
+  --repo ./my-pytorch-repo --ssh lab-gpu --max-budget 1.0 --ppt
 ```
 
 ---
@@ -148,18 +153,18 @@ labclaw run "Sweep sparse retention ratios on 32k context" --repo ./my-pytorch-r
 
 | Command | Description |
 | --- | --- |
-| `labclaw demo [--lang zh\|en]` | Zero-key offline 3-second showcase generating a real 16:9 weekly `.pptx` |
-| `labclaw weekly [DIR] [--days 7 --cite-style ... --template ...]` | Scan any existing project repo (git, metrics, figures, crash logs, `.bib`/PDF) → `.pptx` |
-| `labclaw verify <FILE> [--json]` | Live-audit DOIs, arXiv IDs & BibTeX entries for fabrications, mismatches & retractions |
-| `labclaw mcp [--cwd DIR]` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio |
-| `labclaw init [--preset ...]` | Initialize a `.labclaw/` BYOK workspace (SQLite WAL + artifact dirs) |
-| `labclaw lit "<query>" [--no-llm --format gbt7714\|apa7\|bibtex]` | Free OpenAlex/arXiv search, DOI/retraction verification & HTML/PDF reading |
-| `labclaw exp "<title>" [--script ... \| --repo DIR --cmd ... \| --ssh ...]` | Run standalone script OR isolated Git worktree multi-file repo experiment (locally or SSH) |
-| `labclaw run "<goal>" [--repo DIR --ssh ... --max-budget ... --ppt]` | Staged 5-phase autonomous research loop with budget, step & worktree isolation |
-| `labclaw resume [run_id] [--max-budget ... --skip-phase]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses |
-| `labclaw status [--run id] [--failures]` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures |
-| `labclaw ppt [--days 7 --cite-style ... --template ...]` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence |
-| `labclaw config doctor` / `ssh-test <host>` | Verify BYOK env vars, local tools, and SSH `rsync`/`scp` readiness |
+| `labclaw demo` | Zero-key offline 3-second showcase generating a real 16:9 weekly `.pptx` (`--lang zh\|en`) |
+| `labclaw weekly [DIR]` | Scan any project repo (git, metrics, figures, crash logs, `.bib`/PDF) → `.pptx` (`--days`, `--cite-style`, `--template`) |
+| `labclaw verify <FILE>` | Live-audit DOIs, arXiv IDs & BibTeX entries for fabrications, mismatches & retractions (`--json`) |
+| `labclaw mcp` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio (`--cwd`) |
+| `labclaw init` | Initialize a `.labclaw/` BYOK workspace (`--preset glm\|deepseek\|gemini\|qwen\|openai\|claude\|openrouter\|ollama`) |
+| `labclaw lit "<query>"` | Free OpenAlex/arXiv search, DOI/retraction verification & HTML/PDF reading (`--no-llm`, `--format`) |
+| `labclaw exp "<title>"` | Run standalone script (`--script`) or isolated Git worktree repo experiment (`--repo`, `--cmd`, `--ssh`) |
+| `labclaw run "<goal>"` | Staged 5-phase autonomous research loop (`--repo`, `--ssh`, `--max-budget`, `--ppt`) |
+| `labclaw resume [run_id]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses (`--max-budget`, `--skip-phase`) |
+| `labclaw status` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures (`--run`, `--failures`) |
+| `labclaw ppt` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence (`--days`, `--cite-style`, `--template`) |
+| `labclaw config doctor` | Verify BYOK env vars, local tools, and SSH `rsync`/`scp` readiness (`config ssh-test <host>`) |
 
 ---
 
