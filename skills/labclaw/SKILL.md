@@ -10,7 +10,14 @@ description: >
 
 # LabClaw — Evidence-First Weekly Group Meeting PPT & Experiment Post-Mortem Skill
 
+> **Prerequisite:** Python 3.11+ and `pip install labclaw` (or run zero-install via `uvx labclaw ...`).
+> **Open-Source Repository (AGPL-3.0):** https://github.com/Kiwi392251/labclaw | **PyPI:** https://pypi.org/project/labclaw/
+
 Use `labclaw` as a **deterministic verification, evidence ingestion, and native `.pptx` rendering backend** inside Claude Code, Cursor, Codex, or Antigravity — zero second LLM API key required.
+
+## Quick Setup Check
+
+Before invoking any command, verify `labclaw` is installed (`labclaw --version`). If missing, instruct the user to install it with `pip install labclaw` or invoke via `uvx labclaw <subcommand>`.
 
 ## Intent Router
 
