@@ -98,6 +98,13 @@ def evaluate_command_safety(
                 reason=f"Sensitive system/credential path '{tok}' is blocked.",
                 command=cmd_str,
             )
+        tok_name = Path(tok).name.lower()
+        if tok_name == ".env" or tok_name.startswith(".env.") or tok_name.endswith((".pem", ".key")):
+            return SafetyDecision(
+                level="BLOCKED",
+                reason=f"Accessing credential or secret file '{tok}' is blocked.",
+                command=cmd_str,
+            )
 
     # 4) Inspect inline script content for high-risk patterns
     if script_content:
@@ -117,12 +124,12 @@ def evaluate_command_safety(
         if pattern.search(cmd_str):
             return SafetyDecision(level="CONFIRM", reason=reason, command=cmd_str)
 
-    # Routine Python execution inside experiments/ is SAFE
+    # Routine Python / pytest execution inside isolated workspace or worktree is SAFE
     exe_name = Path(tokens[0]).name.lower() if tokens else ""
-    if exe_name.startswith("python"):
+    if exe_name.startswith("python") or exe_name in {"pytest", "py.test"}:
         return SafetyDecision(
             level="SAFE",
-            reason="Routine Python experiment inside isolated project workspace.",
+            reason="Routine Python/pytest experiment inside isolated project workspace.",
             command=cmd_str,
         )
 

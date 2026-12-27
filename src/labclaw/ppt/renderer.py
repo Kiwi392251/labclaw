@@ -461,10 +461,29 @@ def render_deck_to_pptx(
                 y = 1.55 + b_i * (card_h + gap)
                 _add_rect(slide, 0.65, y, 12.03, card_h, fill=C_CARD, line=C_BORDER)
                 _add_rect(slide, 0.65, y, 0.10, card_h, fill=C_BLUE)
-                _add_textbox(
-                    slide, 0.92, y + 0.18, 11.55, card_h - 0.30, text[:260],
-                    font_name=font_name, font_size=14, color=C_INK,
-                )
+                lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    box = slide.shapes.add_textbox(
+                        Inches(0.92), Inches(y + 0.18), Inches(11.55), Inches(card_h - 0.30)
+                    )
+                    tf = box.text_frame
+                    tf.word_wrap = True
+                    tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = Inches(0.02)
+                    p1 = tf.paragraphs[0]
+                    p1.space_after = Pt(6)
+                    r1 = p1.add_run()
+                    r1.text = lines[0][:110]
+                    _apply_font(r1, font_name, size_pt=14, color=C_NAVY, bold=True)
+
+                    p2 = tf.add_paragraph()
+                    r2 = p2.add_run()
+                    r2.text = " ".join(lines[1:])[:130]
+                    _apply_font(r2, font_name, size_pt=12, color=C_SLATE, bold=False)
+                else:
+                    _add_textbox(
+                        slide, 0.92, y + 0.20, 11.55, card_h - 0.34, text[:200],
+                        font_name=font_name, font_size=14, color=C_INK,
+                    )
 
         elif spec.layout == "experiment_figure":
             _add_chrome(slide, spec, slide_num=idx, total_slides=total, font_name=font_name, bundle=bundle, repo=repo)

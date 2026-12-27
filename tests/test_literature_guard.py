@@ -549,3 +549,44 @@ def test_retraction_guard_citation_styles_and_external_file_verify(
     assert report["retracted"] == 1
     assert report["unverified"] == 1
     assert report["ok"] is False
+
+
+def test_relevance_filter_rejects_broad_llm_noise_like_yiddish_and_arabic_models() -> None:
+    from labclaw.literature.models import PaperCandidate
+    from labclaw.literature.service import filter_and_rank_candidates
+
+    candidates = [
+        PaperCandidate(
+            title="Yiddish-GPT: A Pretrained Large Language Model for Yiddish",
+            abstract="We train a transformer-based LLM for low-resource Yiddish text generation.",
+            citation_count=40,
+        ),
+        PaperCandidate(
+            title="AraLLM: Benchmarking Arabic Large Language Models",
+            abstract="Comprehensive evaluation of Arabic LLMs across NLP tasks.",
+            citation_count=120,
+        ),
+        PaperCandidate(
+            title="L2 CPU Cache Prefetching Policies for Embedded Cores",
+            abstract="Hardware cache replacement policy without neural networks.",
+            citation_count=55,
+        ),
+        PaperCandidate(
+            title="KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization",
+            abstract="We study KV cache compression via 4-bit quantization during long-context inference.",
+            citation_count=90,
+        ),
+        PaperCandidate(
+            title="H2O: Heavy-Hitter Oracle for Efficient KV Cache Compression",
+            abstract="Dynamic KV cache eviction preserves accuracy while compressing memory.",
+            citation_count=300,
+        ),
+    ]
+
+    kept, dropped = filter_and_rank_candidates(candidates, "kv cache compression llm", limit=10)
+    titles = [c.title for c in kept]
+    assert dropped == 3
+    assert len(kept) == 2
+    assert any("H2O" in t for t in titles)
+    assert any("KVQuant" in t for t in titles)
+    assert all("Yiddish" not in t and "Arabic" not in t and "CPU Cache" not in t for t in titles)

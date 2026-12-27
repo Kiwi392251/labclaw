@@ -90,6 +90,7 @@ def extract_error_diagnostic(
     stderr: str,
     stdout: str = "",
     script_path: Path | None = None,
+    repo_root: Path | None = None,
 ) -> ErrorDiagnostic:
     """Parse Python tracebacks/syntax errors and surrounding script lines without LLM calls."""
     err_text = stderr.strip()
@@ -105,7 +106,7 @@ def extract_error_diagnostic(
         tb_excerpt = primary[tb_idx:].strip()
     else:
         # Handle SyntaxError / IndentationError which omit the "Traceback" header
-        file_matches = list(_SCRIPT_LINE_RE.finditer(primary))
+        file_matches = list(_SCRIPT_LINE_RE.finditer(primary)) or list(_ANY_FILE_LINE_RE.finditer(primary))
         tb_excerpt = primary[file_matches[-1].start() :].strip() if file_matches else primary[-4000:]
     if len(tb_excerpt) > 4000:
         tb_excerpt = tb_excerpt[-4000:]
@@ -135,17 +136,35 @@ def extract_error_diagnostic(
         if headline is None:
             headline = non_empty[-1]
 
-    # Prefer the deepest frame inside `script.py`, fallback to any frame if script.py wasn't matched
+    # Prefer the deepest frame inside `script.py` or inside `repo_root`
     script_matches = list(_SCRIPT_LINE_RE.finditer(primary))
     failing_line: int | None = None
+    resolved_source: Path | None = script_path
     if script_matches:
         failing_line = int(script_matches[-1].group(2))
-    elif script_path is not None:
+    else:
         any_matches = list(_ANY_FILE_LINE_RE.finditer(primary))
         for m in reversed(any_matches):
-            if Path(m.group(1)).name == script_path.name:
-                failing_line = int(m.group(2))
+            raw_fpath = m.group(1)
+            line_num = int(m.group(2))
+            if script_path is not None and Path(raw_fpath).name == script_path.name:
+                failing_line = line_num
+                resolved_source = script_path
                 break
+            if repo_root is not None:
+                cand_path = Path(raw_fpath)
+                if not cand_path.is_absolute():
+                    cand_path = (repo_root / cand_path).resolve()
+                else:
+                    cand_path = cand_path.resolve()
+                try:
+                    cand_path.relative_to(repo_root.resolve())
+                    if cand_path.is_file():
+                        failing_line = line_num
+                        resolved_source = cand_path
+                        break
+                except ValueError:
+                    continue
 
     # Detect missing Python module & map common import names to PyPI package names
     missing_module: str | None = None
@@ -156,7 +175,7 @@ def extract_error_diagnostic(
         top_mod = missing_module.split(".", 1)[0]
         suggested_package = _IMPORT_TO_PYPI.get(top_mod, top_mod)
 
-    code_context = _render_source_context(script_path, failing_line)
+    code_context = _render_source_context(resolved_source, failing_line)
     return ErrorDiagnostic(
         headline=headline[:300] if headline else None,
         failing_line=failing_line,

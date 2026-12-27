@@ -18,7 +18,7 @@ runner = CliRunner()
 def test_cli_version_flag() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0, result.output
-    assert "labclaw 0.2.0" in result.output
+    assert "labclaw 0.3.0" in result.output
 
 
 def test_cli_init_and_workspace_discovery(tmp_path: Path) -> None:
@@ -60,6 +60,21 @@ def test_cli_init_presets_roundtrip(tmp_path: Path) -> None:
     cfg_ds = load_config(ds_dir)
     assert cfg_ds.strong_model.model == "deepseek-chat"
     assert cfg_ds.strong_model.api_key_env == "DEEPSEEK_API_KEY"
+
+    gem_dir = tmp_path / "gemini_proj"
+    res3 = runner.invoke(app, ["init", str(gem_dir), "--preset", "gemini"])
+    assert res3.exit_code == 0, res3.output
+    cfg_gem = load_config(gem_dir)
+    assert cfg_gem.strong_model.model == "gemini-2.5-flash"
+    assert cfg_gem.strong_model.api_key_env == "GEMINI_API_KEY"
+    assert "generativelanguage.googleapis.com" in str(cfg_gem.strong_model.base_url)
+
+    qwen_dir = tmp_path / "qwen_proj"
+    res4 = runner.invoke(app, ["init", str(qwen_dir), "--preset", "qwen"])
+    assert res4.exit_code == 0, res4.output
+    cfg_qwen = load_config(qwen_dir)
+    assert cfg_qwen.strong_model.model == "qwen-plus"
+    assert cfg_qwen.strong_model.api_key_env == "DASHSCOPE_API_KEY"
 
     cl_dir = tmp_path / "claude_proj"
     res3 = runner.invoke(app, ["init", str(cl_dir), "--preset", "claude"])

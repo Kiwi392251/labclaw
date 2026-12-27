@@ -20,7 +20,7 @@ Use `labclaw` as a **deterministic verification, evidence ingestion, and native 
 | "Show me what labclaw produces right now (no setup)" | `labclaw demo --lang zh` |
 | "Check if the citations / DOIs in my paper or BibTeX are real or retracted" | `labclaw verify <file.bib\|.tex\|.md>` (or MCP `labclaw_verify_file_citations`) |
 | "Search real papers and format citations in GB/T 7714 / APA 7th / BibTeX" | `labclaw lit "<query>" --no-llm --format gbt7714\|apa7\|bibtex` (or MCP `labclaw_search_verify_papers`) |
-| "Run a guarded local or detached SSH experiment with traceback diagnostics" | `labclaw exp "<title>" --script <file.py> [--ssh <host>]` (or MCP `labclaw_run_experiment`) |
+| "Run a guarded local, multi-file repo worktree, or detached SSH experiment" | `labclaw exp "<title>" [--script <file.py> \| --repo <dir> --cmd "<cmd>"] [--ssh <host>]` (or MCP `labclaw_run_experiment`) |
 
 ## Core Rules (Anti-Hallucination & Provenance)
 

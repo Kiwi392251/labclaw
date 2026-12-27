@@ -6,6 +6,8 @@ import re
 import shlex
 import shutil
 import subprocess
+import tarfile
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -134,6 +136,98 @@ class SubprocessSSHTransport:
                 stderr=proc.stderr,
             )
         return mode
+
+    def upload_directory(
+        self,
+        host: str,
+        local_dir: Path,
+        remote_dir: str,
+        *,
+        exclude_names: tuple[str, ...] = (
+            ".git",
+            ".venv",
+            "venv",
+            "__pycache__",
+            "node_modules",
+            ".labclaw",
+            ".env",
+        ),
+    ) -> Literal["rsync", "scp"]:
+        """Sync an entire isolated worktree directory to `remote_dir` (rsync or stdlib tar+scp fallback)."""
+        self.ssh_exec(host, f"mkdir -p {shlex.quote(remote_dir)}/artifacts")
+        mode = self.choose_sync_mode(host)
+
+        if mode == "rsync":
+            rsync_bin = shutil.which("rsync") or "rsync"
+            ssh_e = " ".join(["ssh", *SSH_BASE_OPTS])
+            cmd = [rsync_bin, "-az", "-e", ssh_e]
+            for ex in exclude_names:
+                cmd.extend(["--exclude", ex])
+            cmd.extend(["--exclude", ".env.*", "--exclude", "*.pem", "--exclude", "*.key"])
+            cmd.extend(["./", f"{host}:{remote_dir}/"])
+            try:
+                proc = self._runner(cmd, cwd=str(local_dir), capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired as exc:
+                raise NetworkInterruptedError(f"Directory rsync to '{host}' timed out", cause=exc) from exc
+            if proc.returncode != 0:
+                if proc.returncode in {255, 12, 30}:
+                    raise NetworkInterruptedError(
+                        f"Network interrupted syncing directory to '{host}': {proc.stderr.strip()}"
+                    )
+                raise ExecutionError(
+                    f"Failed to rsync directory to '{host}': {proc.stderr.strip()}",
+                    exit_code=proc.returncode,
+                    stderr=proc.stderr,
+                )
+            return "rsync"
+
+        # Pure-stdlib tar.gz + single scp fallback (Windows-safe, excludes secrets & venvs)
+        exclude_set = set(exclude_names)
+        with tempfile.TemporaryDirectory(prefix="labclaw_sync_") as tmp_dir:
+            archive_name = "_labclaw_repo.tar.gz"
+            archive_path = Path(tmp_dir) / archive_name
+
+            def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+                parts = Path(info.name).parts
+                for p in parts:
+                    pl = p.lower()
+                    if p in exclude_set or pl == ".env" or pl.startswith(".env.") or pl.endswith((".pem", ".key")):
+                        return None
+                return info
+
+            with tarfile.open(archive_path, "w:gz") as tf:
+                for child in sorted(local_dir.iterdir()):
+                    if child.name in exclude_set or child.name.lower().startswith(".env"):
+                        continue
+                    tf.add(child, arcname=child.name, filter=_tar_filter)
+
+            scp_bin = shutil.which("scp") or "scp"
+            scp_cmd = [scp_bin, *SSH_BASE_OPTS, archive_name, f"{host}:{remote_dir}/{archive_name}"]
+            try:
+                proc = self._runner(scp_cmd, cwd=tmp_dir, capture_output=True, text=True, timeout=180)
+            except subprocess.TimeoutExpired as exc:
+                raise NetworkInterruptedError(f"Directory scp to '{host}' timed out", cause=exc) from exc
+            if proc.returncode != 0:
+                if proc.returncode == 255:
+                    raise NetworkInterruptedError(f"SSH dropped during directory scp: {proc.stderr.strip()}")
+                raise ExecutionError(
+                    f"Failed to scp repo archive to '{host}': {proc.stderr.strip()}",
+                    exit_code=proc.returncode,
+                    stderr=proc.stderr,
+                )
+
+        extract_cmd = (
+            f"cd {shlex.quote(remote_dir)} && "
+            f"tar -xzf {archive_name} && rm -f {archive_name}"
+        )
+        ex_proc = self.ssh_exec(host, extract_cmd, timeout=120)
+        if ex_proc.returncode != 0:
+            raise ExecutionError(
+                f"Failed to extract uploaded repo on '{host}': {ex_proc.stderr.strip()}",
+                exit_code=ex_proc.returncode,
+                stderr=ex_proc.stderr,
+            )
+        return "scp"
 
     def download_results(
         self,
@@ -308,6 +402,80 @@ class SSHDetachedExecutor:
             hypothesis=hypothesis,
             execution_target=f"ssh:{ssh_host}",
             command=" ".join(remote_cmd_parts),
+            workdir=rel_workdir,
+        )
+        return self.repo.create_remote_job(
+            job_id=jid,
+            exp_id=eid,
+            ssh_host=ssh_host,
+            remote_dir=remote_dir,
+            remote_pid=remote_pid,
+        )
+
+    def submit_repo_command(
+        self,
+        *,
+        run_id: str,
+        ssh_host: str,
+        title: str,
+        worktree_dir: Path,
+        command_parts: list[str],
+        hypothesis: str | None = None,
+        exp_id: str | None = None,
+    ) -> dict:
+        """Upload an isolated repo worktree + wrapper, launch detached remote command, record remote_job."""
+        eid = exp_id or new_id("exp")
+        jid = new_id("rjob")
+        exp_dir = (self.paths.experiments_dir / eid).resolve()
+        exp_dir.mkdir(parents=True, exist_ok=True)
+        (exp_dir / "artifacts").mkdir(exist_ok=True)
+
+        decision = evaluate_command_safety(
+            command_parts,
+            workspace_root=self.paths.root,
+            workdir=worktree_dir,
+            is_ssh=True,
+        )
+        enforce_safety(decision, auto_approve=self.auto_approve, confirmer=self.confirmer)
+
+        wrapper_path = exp_dir / "_labclaw_run.sh"
+        wrapper_path.write_text(WRAPPER_TEMPLATE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+
+        remote_base = self._expand_remote_base(ssh_host)
+        remote_dir = f"{remote_base}/{self.project_slug}/{jid}"
+
+        self.transport.upload_directory(ssh_host, worktree_dir, remote_dir)
+        self.transport.upload_files(ssh_host, exp_dir, remote_dir, ["_labclaw_run.sh"])
+
+        quoted_dir = shlex.quote(remote_dir)
+        quoted_args = " ".join(shlex.quote(a) for a in command_parts)
+        launch_cmd = (
+            f"chmod +x {quoted_dir}/_labclaw_run.sh && "
+            f"(if command -v setsid >/dev/null 2>&1; then "
+            f"setsid sh {quoted_dir}/_labclaw_run.sh {quoted_dir} {quoted_args} </dev/null >/dev/null 2>&1 & "
+            f"else "
+            f"nohup sh {quoted_dir}/_labclaw_run.sh {quoted_dir} {quoted_args} </dev/null >/dev/null 2>&1 & "
+            f"fi; echo $!)"
+        )
+        proc = self.transport.ssh_exec(ssh_host, launch_cmd)
+        if proc.returncode != 0:
+            raise ExecutionError(
+                f"Failed to launch detached remote repo job on '{ssh_host}': {proc.stderr.strip()}",
+                exit_code=proc.returncode,
+                stderr=proc.stderr,
+            )
+
+        pid_str = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else ""
+        remote_pid = int(pid_str) if pid_str.isdigit() else None
+
+        rel_workdir = str(exp_dir.relative_to(self.paths.root))
+        self.repo.create_experiment(
+            exp_id=eid,
+            run_id=run_id,
+            title=title,
+            hypothesis=hypothesis,
+            execution_target=f"ssh:{ssh_host}",
+            command=" ".join(command_parts),
             workdir=rel_workdir,
         )
         return self.repo.create_remote_job(

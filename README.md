@@ -6,7 +6,7 @@
 *Evidence-First Academic Group-Meeting PPTX & Experiment Post-Mortem Engine — Standalone CLI, Zero-Key Offline Mode, or MCP & Skill for Claude Code / Cursor / Codex / Antigravity.*
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![Version](https://img.shields.io/badge/version-0.2.0-10B981.svg)](pyproject.toml)
+[![Version](https://img.shields.io/badge/version-0.3.0-10B981.svg)](pyproject.toml)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 [![Zero Docker](https://img.shields.io/badge/Docker-Not%20Required-1B365D.svg)](#no-docker-local--detached-ssh)
 [![Dependencies: 7](https://img.shields.io/badge/runtime%20deps-7%20lightweight%20pkgs-2B6CB0.svg)](pyproject.toml)
@@ -20,6 +20,13 @@
 ### Try It in 3 Seconds — Zero API Keys, Zero Network, Real 16:9 `.pptx` Output
 
 ```bash
+# Install via PyPI (once v0.3.0 release is published):
+pip install labclaw          # or: uvx labclaw demo --lang zh
+
+# Or install directly from GitHub without cloning:
+uv tool install git+https://github.com/Kiwi392251/labclaw.git
+
+# Or run from source:
 git clone https://github.com/Kiwi392251/labclaw.git && cd labclaw && uv sync
 uv run labclaw demo --lang zh        # or --lang en
 ```
@@ -98,21 +105,25 @@ Exposed deterministic MCP tools:
 
 ---
 
-## Usage Mode 3 — Full BYOK Autonomous Research CLI + Detached SSH GPU Runner
+## Usage Mode 3 — Full BYOK Autonomous Research CLI, Multi-File `--repo` Mode & Detached SSH GPU Runner
 
-Want an autonomous, lid-close-resumable research loop with a hard USD budget ceiling? Pick any BYOK preset (`glm` | `deepseek` | `openai` | `claude` | `openrouter` | `ollama`):
+Want an autonomous, lid-close-resumable research loop with a hard USD budget ceiling? Pick any BYOK preset (`glm` | `deepseek` | `gemini` | `qwen` | `openai` | `claude` | `openrouter` | `ollama`):
 
 ```bash
 mkdir my-study && cd my-study
-labclaw init --preset glm --name "KV Cache Study" --author "Your Name" --lab "AI Lab"
-export ZHIPU_API_KEY="your-key.secret"   # or DEEPSEEK_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
+labclaw init --preset gemini --name "KV Cache Study" --author "Your Name" --lab "AI Lab"
+export GEMINI_API_KEY="AIza..."   # or ZHIPU_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY
 labclaw config doctor
 
 # Free zero-token literature search & GB/T 7714 / APA 7th / BibTeX citation export
 labclaw lit "kv cache compression" --top-k 3 --no-llm --format gbt7714
 
-# Full 5-phase autonomous workflow (literature -> plan -> experiment -> analyze -> ppt)
-# with SQLite WAL resumability, isolated venv auto-install, traceback diagnostics & hard budget cap
+# Run inside an EXISTING multi-file Git/PyTorch repo via isolated Git Worktree (your main repo stays 100% untouched!)
+# Archives unified diff to experiments/<exp_id>/changes.patch for one-line `git apply`
+labclaw exp "Test 4-bit KV quant" --repo ./my-pytorch-repo --cmd "python eval.py"
+labclaw run "Optimize KV quantization recall on LongBench" --repo ./my-pytorch-repo --max-budget 0.30 --auto-approve --ppt
+
+# Or full 5-phase autonomous standalone workflow (literature -> plan -> experiment -> analyze -> ppt)
 labclaw run "Compare KV cache retention ratios on synthetic recall & latency" \
   --max-budget 0.20 --auto-approve --ppt
 
@@ -124,11 +135,11 @@ labclaw resume --skip-phase          # skip a stuck phase cleanly to analyze/ppt
 
 ### No-Docker Local & Detached SSH
 
-`labclaw` uses native system `ssh` (inheriting `~/.ssh/config`, `ProxyJump`, and `ssh-agent`) + bidirectional `rsync`/`scp` fallback (macOS, Linux, Windows OpenSSH) with a POSIX `setsid`/`nohup` wrapper so **GPU jobs survive laptop lid-close** and silent OOM kills (`SIGKILL`) are detected automatically:
+`labclaw` uses native system `ssh` (inheriting `~/.ssh/config`, `ProxyJump`, and `ssh-agent`) + bidirectional `rsync`/`scp` fallback (including pure-stdlib `tar.gz` + `scp` worktree upload on Windows / `rsync`-free clusters) with a POSIX `setsid`/`nohup` wrapper so **GPU jobs survive laptop lid-close** and silent OOM kills (`SIGKILL`) are detected automatically:
 
 ```bash
 labclaw config ssh-test lab-gpu
-labclaw run "Sweep sparse retention ratios on 32k context" --ssh lab-gpu --max-budget 1.0 --ppt
+labclaw run "Sweep sparse retention ratios on 32k context" --repo ./my-pytorch-repo --ssh lab-gpu --max-budget 1.0 --ppt
 ```
 
 ---
@@ -143,8 +154,8 @@ labclaw run "Sweep sparse retention ratios on 32k context" --ssh lab-gpu --max-b
 | `labclaw mcp [--cwd DIR]` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio |
 | `labclaw init [--preset ...]` | Initialize a `.labclaw/` BYOK workspace (SQLite WAL + artifact dirs) |
 | `labclaw lit "<query>" [--no-llm --format gbt7714\|apa7\|bibtex]` | Free OpenAlex/arXiv search, DOI/retraction verification & HTML/PDF reading |
-| `labclaw exp "<title>" [--script ... --ssh ...]` | Guarded local venv or detached SSH experiment with structured traceback diagnostics |
-| `labclaw run "<goal>" [--ssh ... --max-budget ... --ppt]` | Staged 5-phase autonomous research loop with budget & step circuit-breakers |
+| `labclaw exp "<title>" [--script ... \| --repo DIR --cmd ... \| --ssh ...]` | Run standalone script OR isolated Git worktree multi-file repo experiment (locally or SSH) |
+| `labclaw run "<goal>" [--repo DIR --ssh ... --max-budget ... --ppt]` | Staged 5-phase autonomous research loop with budget, step & worktree isolation |
 | `labclaw resume [run_id] [--max-budget ... --skip-phase]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses |
 | `labclaw status [--run id] [--failures]` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures |
 | `labclaw ppt [--days 7 --cite-style ... --template ...]` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence |

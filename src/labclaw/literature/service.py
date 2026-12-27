@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,18 @@ _GENERIC_ACADEMIC_WORDS = {
     "task", "technique", "techniques", "test", "theory", "time", "training", "using",
 }
 
+# High-frequency broad AI/CS background terms that should NOT alone qualify a paper
+# when more specific topic terms exist (prevents e.g. Yiddish/Arabic LLM papers matching
+# "kv cache compression llm" solely via "llm"/"language").
+_BROAD_DOMAIN_TERMS = {
+    "ai", "algorithm", "algorithms", "attention", "benchmark", "benchmarks",
+    "classification", "computational", "dataset", "datasets", "embedding", "embeddings",
+    "generation", "generative", "inference", "language", "large", "llm", "llms",
+    "machine", "neural", "network", "networks", "nlp", "parameter", "parameters",
+    "prediction", "pretraining", "pretrained", "representation", "scaling", "sequence",
+    "text", "token", "tokens", "transformer", "transformers", "vision",
+}
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
 
 
@@ -66,11 +79,18 @@ def _stem_token(tok: str) -> str:
 
 
 def extract_query_terms(query: str) -> tuple[set[str], set[str]]:
-    """Return (domain_specific_terms, all_meaningful_terms) extracted from a search query."""
+    """Return (core_domain_terms, all_meaningful_terms) extracted from a search query."""
     raw_tokens = [m.group(0).lower() for m in _TOKEN_RE.finditer(query)]
     all_terms = {t for t in raw_tokens if len(t) >= 2 and t not in _EN_STOPWORDS}
     specific = {t for t in all_terms if t not in _GENERIC_ACADEMIC_WORDS}
-    return specific, all_terms
+    core = {t for t in specific if t not in _BROAD_DOMAIN_TERMS}
+    return (core if core else specific), all_terms
+
+
+def _query_bigrams(query: str) -> list[str]:
+    tokens = [m.group(0).lower() for m in _TOKEN_RE.finditer(query) if len(m.group(0)) >= 2]
+    filtered = [t for t in tokens if t not in _EN_STOPWORDS and t not in _GENERIC_ACADEMIC_WORDS]
+    return [f"{a} {b}" for a, b in zip(filtered, filtered[1:], strict=False)]
 
 
 def _text_token_stems(text: str) -> tuple[set[str], set[str], str]:
@@ -93,8 +113,8 @@ def _term_matches(term: str, raw_tokens: set[str], stems: set[str], lower_text: 
 
 
 def score_candidate_relevance(cand: PaperCandidate, query: str) -> tuple[float, int]:
-    """Score candidate relevance to `query`, returning (weighted_score, specific_term_hits)."""
-    specific_terms, all_terms = extract_query_terms(query)
+    """Score candidate relevance to `query`, returning (weighted_score, core_term_hits)."""
+    core_terms, all_terms = extract_query_terms(query)
     if not all_terms:
         return 1.0, 1
 
@@ -102,24 +122,36 @@ def score_candidate_relevance(cand: PaperCandidate, query: str) -> tuple[float, 
     a_raw, a_stems, a_lower = _text_token_stems(cand.abstract or "")
 
     score = 0.0
-    specific_hits = 0
+    core_hits = 0
     for term in all_terms:
         in_title = _term_matches(term, t_raw, t_stems, t_lower)
         in_abs = _term_matches(term, a_raw, a_stems, a_lower)
         if not (in_title or in_abs):
             continue
-        if term in specific_terms:
-            specific_hits += 1
+        if term in core_terms:
+            core_hits += 1
             if in_title:
                 score += 3.0
             if in_abs:
                 score += 1.2
+        elif term in _BROAD_DOMAIN_TERMS:
+            if in_title:
+                score += 0.6
+            if in_abs:
+                score += 0.2
         else:
             if in_title:
-                score += 0.8
+                score += 0.5
             if in_abs:
-                score += 0.3
-    return score, specific_hits
+                score += 0.15
+
+    # Reward exact adjacent query phrase matches in title (e.g. "kv cache")
+    for bg in _query_bigrams(query):
+        if bg in t_lower:
+            score += 2.5
+        elif bg in a_lower:
+            score += 0.8
+    return score, core_hits
 
 
 def filter_and_rank_candidates(
@@ -128,23 +160,41 @@ def filter_and_rank_candidates(
     *,
     limit: int = 10,
 ) -> tuple[list[PaperCandidate], int]:
-    """Filter out off-topic papers (zero domain-term match) and rank by query relevance."""
-    specific_terms, all_terms = extract_query_terms(query)
+    """Filter out off-topic papers using minimum core-term coverage and rank by query relevance."""
+    core_terms, all_terms = extract_query_terms(query)
     if not all_terms:
         return candidates[:limit], 0
 
+    n_core = len(core_terms)
+    if n_core == 0:
+        min_core_hits = 0
+    elif n_core == 1:
+        min_core_hits = 1
+    elif n_core <= 3:
+        min_core_hits = 2
+    else:
+        min_core_hits = max(2, math.ceil(n_core * 0.5))
+
     scored: list[tuple[float, int, PaperCandidate]] = []
+    title_fallback: list[tuple[float, int, PaperCandidate]] = []
     dropped = 0
     for cand in candidates:
-        score, spec_hits = score_candidate_relevance(cand, query)
-        if specific_terms and spec_hits == 0:
+        score, core_hits = score_candidate_relevance(cand, query)
+        if n_core > 0 and core_hits < min_core_hits:
+            if core_hits >= 1 and score >= 3.0:
+                title_fallback.append((score, int(cand.citation_count or 0), cand))
             dropped += 1
             continue
-        if not specific_terms and score <= 0.0:
+        if n_core == 0 and score <= 0.0:
             dropped += 1
             continue
         cites = int(cand.citation_count or 0)
         scored.append((score, cites, cand))
+
+    # Only relax to strong title-hit fallback if strict coverage yielded zero results on a 3+ term query
+    if not scored and n_core >= 3 and title_fallback:
+        scored = title_fallback
+        dropped = max(0, len(candidates) - len(scored))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in scored[:limit]], dropped

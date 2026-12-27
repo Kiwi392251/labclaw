@@ -17,6 +17,7 @@ from labclaw.config import (
 )
 from labclaw.db import Database, Repository
 from labclaw.executors.local import LocalVenvExecutor
+from labclaw.executors.repo import RepoWorkspaceExecutor
 from labclaw.literature.arxiv import ArxivClient
 from labclaw.literature.citation_guard import verify_external_file
 from labclaw.literature.models import CiteStyle, format_citation
@@ -124,18 +125,21 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "labclaw_run_experiment",
         "description": (
-            "Run a guarded local Python experiment script in an isolated experiment directory, capturing "
-            "metrics.json, figures, and structured traceback + failing-line diagnostics into SQLite."
+            "Run a guarded local Python experiment script OR run a command inside an isolated Git worktree "
+            "of an existing multi-file repository (`repo_path` + `command`), capturing metrics.json, "
+            "figures, changes.patch, and structured traceback + failing-line diagnostics into SQLite."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "title": {"type": "string"},
-                "script_content": {"type": "string"},
+                "script_content": {"type": "string", "description": "Standalone Python script (omit if using repo_path + command)."},
+                "repo_path": {"type": "string", "description": "Optional existing Git/Python repository for isolated worktree execution."},
+                "command": {"type": "string", "description": "Command to execute inside repo_path (e.g. 'python train.py' or 'pytest -q')."},
                 "hypothesis": {"type": "string"},
                 "workspace_dir": {"type": "string"},
             },
-            "required": ["title", "script_content"],
+            "required": ["title"],
         },
     },
 ]
@@ -290,8 +294,10 @@ class LabClawMCPServer:
         if name == "labclaw_run_experiment":
             title = str(args.get("title") or "MCP Experiment").strip()
             script_content = str(args.get("script_content") or "")
-            if not script_content.strip():
-                raise ValueError("script_content is required.")
+            repo_raw = str(args.get("repo_path") or "").strip()
+            command = str(args.get("command") or "").strip()
+            if not script_content.strip() and not (repo_raw and command):
+                raise ValueError("Provide either `script_content`, or both `repo_path` and `command`.")
             ws_dir = self._resolve_dir(args.get("workspace_dir"))
             try:
                 ws_root = find_workspace_root(ws_dir)
@@ -301,22 +307,37 @@ class LabClawMCPServer:
                 cfg_exec = ExecutionConfig()
             paths = WorkspacePaths(ws_root)
             paths.ensure_dirs()
+            patch_rel: str | None = None
             with Database(paths.db_path) as db:
                 repo = Repository(db)
                 run = repo.create_run(goal=title, target_phases=["experiment"])
                 executor = LocalVenvExecutor(repo=repo, paths=paths, config=cfg_exec, auto_approve=False)
-                res = executor.run_script(
-                    run_id=run["run_id"],
-                    title=title,
-                    hypothesis=args.get("hypothesis"),
-                    script_content=script_content,
-                )
+                if repo_raw and command:
+                    repo_exec = RepoWorkspaceExecutor(
+                        repo=repo, paths=paths, config=cfg_exec, local_executor=executor
+                    )
+                    wt = repo_exec.prepare_worktree(run["run_id"], self._resolve_dir(repo_raw))
+                    res, patch_rel, _ = repo_exec.run_repo_command(
+                        run_id=run["run_id"],
+                        wt_dir=wt.worktree_dir,
+                        title=title,
+                        command=command,
+                        hypothesis=args.get("hypothesis"),
+                    )
+                else:
+                    res = executor.run_script(
+                        run_id=run["run_id"],
+                        title=title,
+                        hypothesis=args.get("hypothesis"),
+                        script_content=script_content,
+                    )
             return {
                 "exp_id": res.exp_id,
                 "status": res.status,
                 "exit_code": res.exit_code,
                 "metrics": res.metrics,
                 "figure_paths": res.figure_paths,
+                "patch_path": patch_rel,
                 "error_headline": res.error_headline,
                 "failing_line": res.failing_line,
                 "code_context": res.code_context,

@@ -25,6 +25,22 @@ def _fmt_metric_val(val: object) -> str:
     return str(val)[:28]
 
 
+def _trim_clean(text: str, limit: int) -> str:
+    """Trim prose cleanly at a sentence or word boundary for crisp projector readability."""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    # Prefer ending at a natural sentence boundary if one falls near the target length
+    for sep in ("。", ". "):
+        idx = cleaned.find(sep, int(limit * 0.50), limit)
+        if idx != -1:
+            return cleaned[: idx + 1].strip()
+    cut = cleaned[: max(1, limit - 1)]
+    if " " in cut and cut.isascii():
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:-") + "…"
+
+
 def _scalar_metrics(metrics: dict) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     for k, v in metrics.items():
@@ -222,21 +238,34 @@ def build_deterministic_deck_spec(
             bullets: list[str] = []
             notes_lines: list[str] = []
             for p in chunk:
-                first = p.authors[0] if p.authors else "Unknown"
+                first_raw = p.authors[0] if p.authors else "Unknown"
+                short_author = first_raw if any("\u4e00" <= c <= "\u9fff" for c in first_raw) else first_raw.split()[-1]
+                if len(p.authors) > 1:
+                    short_author += " et al."
                 yr = p.year or "n.d."
-                tier = f"[{p.full_text_source or ('local' if p.verification_status == 'local_unverified' else 'abstract')}]"
                 ident = f"DOI:{p.doi}" if p.doi else (f"arXiv:{p.arxiv_id}" if p.arxiv_id else p.source_file or "local")
+                header_line = f"[@{p.paper_id}] {_trim_clean(p.title, 68)} ({short_author}, {yr})"
                 if p.verified_claims:
                     claim_str = p.verified_claims[0]["claim"]
                     snippet = p.verified_claims[0]["snippet"]
-                    bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {claim_str[:120]}")
-                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Verified snippet: \"{snippet}\"")
+                    takeaway_line = _trim_clean(claim_str, 108)
+                    notes_lines.append(
+                        f"[Provenance] [{p.paper_id}] {p.title} ({ident})\n"
+                        f"  Verified snippet: \"{snippet}\""
+                    )
                 elif p.note_summary:
-                    bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {p.note_summary[:120]}")
-                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Source={p.source_file or 'SQLite'}")
+                    takeaway_line = _trim_clean(p.note_summary, 108)
+                    notes_lines.append(
+                        f"[Provenance] [{p.paper_id}] {p.title} ({ident}) Source={p.source_file or 'SQLite'}\n"
+                        f"  Note: {p.note_summary}"
+                    )
                 else:
-                    bullets.append(f"[@{p.paper_id}] {p.title[:82]} ({first}, {yr}) {tier} — {p.abstract_excerpt[:115]}")
-                    notes_lines.append(f"[Provenance] [{p.paper_id}] ({ident}) Status={p.verification_status} File={p.source_file or 'SQLite'}")
+                    takeaway_line = _trim_clean(p.abstract_excerpt, 108)
+                    notes_lines.append(
+                        f"[Provenance] [{p.paper_id}] {p.title} ({ident}) Status={p.verification_status} File={p.source_file or 'SQLite'}\n"
+                        f"  Excerpt: {p.abstract_excerpt}"
+                    )
+                bullets.append(f"{header_line}\n{takeaway_line}" if takeaway_line else header_line)
 
             suffix = f" ({page_idx + 1}/{total_pages})" if total_pages > 1 else ""
             lit_sub = (

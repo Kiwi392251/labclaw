@@ -303,3 +303,45 @@ def test_overview_two_kpi_cards_span_full_width_symmetrically(
     assert len(kpi_rects) == 2
     right_edge = max(s.left + s.width for s in kpi_rects)
     assert abs(right_edge - Inches(12.68)) < Inches(0.08)
+
+
+def test_large_literature_uses_concise_two_line_cards_with_full_provenance_notes(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    for i in range(1, 13):
+        repo.upsert_paper(
+            {
+                "paper_id": f"author2024_paper{i}",
+                "title": f"A Comprehensive Investigation Into Adaptive KV Cache Quantization Technique Variant {i}",
+                "authors": ["Alice Chen", "Bob Smith", "Carol Wu"],
+                "year": 2024,
+                "doi": f"10.1000/kv.{i}",
+                "abstract": (
+                    f"Paper {i} demonstrates that 4-bit group quantization retains 93.{i % 9}% recall "
+                    "across 32k long-context evaluation benchmarks while cutting GPU VRAM footprint by 3.5x "
+                    "compared to standard FP16 key-value caching baselines."
+                ),
+                "source": "openalex",
+                "verification_status": "verified_doi",
+            }
+        )
+    cfg = load_config(workspace.root)
+    bundle = aggregate_weekly_evidence(repo, workspace, cfg, days=7)
+    deck, warnings = plan_deck_spec(bundle, repo, use_llm=False, lang="zh")
+    assert warnings == []
+
+    lit_slides = [s for s in deck.slides if s.layout == "literature_grid"]
+    assert len(lit_slides) == 3  # Top-9 paginated cleanly across 3 slides
+    for slide in lit_slides:
+        assert len(slide.bullets) == 3
+        for card in slide.bullets:
+            lines = [ln for ln in card.splitlines() if ln.strip()]
+            assert len(lines) == 2
+            assert len(lines[0]) <= 110
+            assert len(lines[1]) <= 115
+        assert "[Provenance]" in slide.speaker_notes
+
+    out_pptx = workspace.reports_dir / "large_lit.pptx"
+    render_deck_to_pptx(deck, bundle, repo, out_pptx)
+    prs = Presentation(str(out_pptx))
+    assert len(prs.slides) >= 6

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from labclaw.config import ProjectConfig
@@ -11,6 +12,7 @@ from labclaw.engine.agent_loop import ResumableAgentLoop
 from labclaw.engine.state_machine import PhaseHandler
 from labclaw.engine.tools import ToolRegistry
 from labclaw.executors.local import LocalVenvExecutor
+from labclaw.executors.repo import RepoWorkspaceExecutor
 from labclaw.executors.ssh import SSHDetachedExecutor
 from labclaw.llm.base import LLMClient
 from labclaw.llm.budget import BudgetGuard
@@ -28,6 +30,12 @@ def build_experiment_phase(
     def _handle(run_id: str, run_state: dict[str, Any]) -> dict[str, Any]:
         target = str(run_state.get("execution_target") or "local")
         is_ssh = target.startswith("ssh:")
+        ssh_host = target.split(":", 1)[1] if is_ssh else None
+        snapshot = run_state.get("config_snapshot") or {}
+        raw_repo_path = str(snapshot.get("repo_path") or "").strip()
+        default_repo_cmd = str(snapshot.get("repo_cmd") or "").strip()
+        repo_mode = bool(raw_repo_path)
+
         registry = ToolRegistry()
         attempts = {"count": 0}
         max_script_attempts = 4
@@ -217,26 +225,209 @@ def build_experiment_phase(
                 handler=_tool_install_packages,
             )
 
-        registry.register(
-            name="run_experiment",
-            description=(
-                "Write and execute a Python experiment script in an isolated experiment directory "
-                "(local venv or detached SSH). Always save quantitative metrics to "
-                "os.environ['LABCLAW_METRICS_PATH'] (JSON) and figures to "
-                "os.environ['LABCLAW_EXP_DIR']/artifacts/*.png."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "title": {"type": "string"},
-                    "hypothesis": {"type": "string"},
-                    "script_content": {"type": "string", "description": "Complete executable Python script"},
-                    "script_args": {"type": "array", "items": {"type": "string"}},
+        # Multi-file Git Worktree Repository Mode (`--repo`)
+        repo_context = ""
+        if repo_mode:
+            repo_exec = RepoWorkspaceExecutor(
+                repo=repo,
+                paths=local_executor.paths,
+                config=config.execution,
+                local_executor=local_executor,
+                ssh_executor=ssh_executor,
+            )
+            wt_handle = repo_exec.prepare_worktree(run_id, Path(raw_repo_path))
+            wt_dir = wt_handle.worktree_dir
+            top_files = repo_exec.list_files(wt_dir, max_files=30)
+            cmd_hint = f"\nSuggested entry command: `{default_repo_cmd}`" if default_repo_cmd else ""
+            repo_context = (
+                f"\nRepository Mode (isolated {wt_handle.mode}, base={wt_handle.base_commit or 'snapshot'}): "
+                f"source={wt_handle.source_repo.name}\n"
+                f"Top repository files ({len(top_files)} shown): {top_files}{cmd_hint}"
+            )
+
+            def _tool_repo_list_files(args: dict[str, Any]) -> dict[str, Any]:
+                subdir = str(args.get("subdir") or ".")
+                max_f = max(1, min(300, int(args.get("max_files") or 120)))
+                files = repo_exec.list_files(wt_dir, subdir=subdir, max_files=max_f)
+                return {"ok": True, "subdir": subdir, "count": len(files), "files": files}
+
+            def _tool_repo_search(args: dict[str, Any]) -> dict[str, Any]:
+                pattern = str(args.get("pattern") or "")
+                glob_pat = str(args.get("glob") or "*.py")
+                hits = repo_exec.search_files(wt_dir, pattern, glob=glob_pat, max_hits=40)
+                return {"ok": True, "pattern": pattern, "hits": hits}
+
+            def _tool_repo_read_file(args: dict[str, Any]) -> dict[str, Any]:
+                rel_p = str(args.get("path") or "")
+                s_ln = int(args.get("start_line") or 1)
+                e_ln = int(args.get("end_line") or 220)
+                return repo_exec.read_file(wt_dir, rel_p, start_line=s_ln, end_line=e_ln)
+
+            def _tool_repo_apply_patch(args: dict[str, Any]) -> dict[str, Any]:
+                rel_p = str(args.get("path") or "")
+                old_t = str(args.get("old_text") or "")
+                new_t = str(args.get("new_text") or "")
+                return repo_exec.apply_patch(wt_dir, rel_p, old_text=old_t, new_text=new_t)
+
+            def _tool_repo_diff_summary(args: dict[str, Any]) -> dict[str, Any]:
+                patch_text, diff_stat = repo_exec.compute_diff(wt_dir)
+                return {
+                    "ok": True,
+                    "has_changes": bool(patch_text.strip()),
+                    "diff_stat": diff_stat,
+                    "diff_preview": patch_text[:4000],
+                }
+
+            def _tool_repo_run_command(args: dict[str, Any]) -> dict[str, Any]:
+                if attempts["count"] >= max_script_attempts:
+                    return {
+                        "ok": False,
+                        "retry_limit_reached": True,
+                        "error": (
+                            f"Reached maximum {max_script_attempts} experiment runs in this session. "
+                            "Stop retrying and summarize observed metrics, diffs, and failures."
+                        ),
+                    }
+                attempts["count"] += 1
+                title = str(args.get("title") or "Repo Experiment")
+                command = str(args.get("command") or default_repo_cmd or "").strip()
+                if not command:
+                    return {"ok": False, "error": "Provide a command to run, e.g. 'python train.py' or 'pytest -q'."}
+                hypothesis = args.get("hypothesis")
+                res, patch_rel, diff_stat = repo_exec.run_repo_command(
+                    run_id=run_id,
+                    wt_dir=wt_dir,
+                    title=title,
+                    command=command,
+                    hypothesis=hypothesis,
+                    ssh_host=ssh_host,
+                )
+                payload: dict[str, Any] = {
+                    "exp_id": res.exp_id,
+                    "status": res.status,
+                    "exit_code": res.exit_code,
+                    "metrics": res.metrics,
+                    "figure_paths": res.figure_paths,
+                    "patch_path": patch_rel,
+                    "diff_stat": diff_stat,
+                    "stdout_tail": res.stdout[-2500:],
+                    "stderr_tail": res.stderr[-4000:],
+                    "stderr_truncated": len(res.stderr) > 4000,
+                    "failure_id": res.failure_id,
+                    "failure_category": res.failure_category,
+                }
+                if res.status != "completed":
+                    payload["error_headline"] = res.error_headline
+                    payload["failing_line"] = res.failing_line
+                    if res.code_context:
+                        payload["code_context"] = res.code_context
+                    if res.missing_module:
+                        payload["missing_module"] = res.missing_module
+                        payload["suggested_package"] = res.suggested_package
+                return payload
+
+            registry.register(
+                name="repo_list_files",
+                description="List files inside the isolated repository worktree.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "subdir": {"type": "string", "description": "Relative subdirectory (default '.')."},
+                        "max_files": {"type": "integer"},
+                    },
                 },
-                "required": ["title", "script_content"],
-            },
-            handler=_tool_run_experiment,
-        )
+                handler=_tool_repo_list_files,
+            )
+            registry.register(
+                name="repo_search",
+                description="Search text/regex patterns inside the isolated repository worktree.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "glob": {"type": "string", "description": "Filename glob filter (default '*.py')."},
+                    },
+                    "required": ["pattern"],
+                },
+                handler=_tool_repo_search,
+            )
+            registry.register(
+                name="repo_read_file",
+                description="Read a line-numbered file slice inside the isolated repository worktree.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"},
+                    },
+                    "required": ["path"],
+                },
+                handler=_tool_repo_read_file,
+            )
+            registry.register(
+                name="repo_apply_patch",
+                description=(
+                    "Edit an existing file (exact unique `old_text` -> `new_text`) or create a new file "
+                    "(empty `old_text`) strictly inside the isolated worktree; never modifies the user's main repo."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                    },
+                    "required": ["path", "old_text", "new_text"],
+                },
+                handler=_tool_repo_apply_patch,
+            )
+            registry.register(
+                name="repo_run_command",
+                description=(
+                    "Run a direct command (e.g. 'python train.py --lr 3e-4' or 'pytest -q') inside the "
+                    "isolated worktree (locally or synced to SSH). Captures metrics.json, PNG figures, "
+                    "traceback diagnostics, and archives changes.patch."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "command": {"type": "string"},
+                        "hypothesis": {"type": "string"},
+                    },
+                    "required": ["title", "command"],
+                },
+                handler=_tool_repo_run_command,
+            )
+            registry.register(
+                name="repo_diff_summary",
+                description="Inspect current git diff stat and patch preview inside the isolated worktree.",
+                parameters={"type": "object", "properties": {}},
+                handler=_tool_repo_diff_summary,
+            )
+
+        if not repo_mode:
+            registry.register(
+                name="run_experiment",
+                description=(
+                    "Write and execute a Python experiment script in an isolated experiment directory "
+                    "(local venv or detached SSH). Always save quantitative metrics to "
+                    "os.environ['LABCLAW_METRICS_PATH'] (JSON) and figures to "
+                    "os.environ['LABCLAW_EXP_DIR']/artifacts/*.png."
+                ),
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string"},
+                        "hypothesis": {"type": "string"},
+                        "script_content": {"type": "string", "description": "Complete executable Python script"},
+                        "script_args": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["title", "script_content"],
+                },
+                handler=_tool_run_experiment,
+            )
         registry.register(
             name="list_run_experiments",
             description="Inspect experiments already completed or failed for this run, including recorded root causes.",
@@ -308,24 +499,44 @@ def build_experiment_phase(
             else "1. Use packages already available on the remote SSH host or pure Python standard library.\n"
         )
 
-        system_prompt = (
-            "You are an autonomous computational researcher executing experiments cleanly and honestly.\n"
-            "Rules:\n"
-            f"{install_rule}"
-            "2. Write concise, self-contained Python scripts (~60-120 lines) that save JSON metrics to "
-            "`os.environ['LABCLAW_METRICS_PATH']` and raster `.png` plots to `os.environ['LABCLAW_EXP_DIR'] + '/artifacts/'` "
-            "(prefer `.png` over `.svg` so figures embed cleanly in `.pptx`).\n"
-            "3. If an experiment fails, inspect `error_headline`, `failing_line`, `code_context`, and `stderr_tail` "
-            "(or call `read_experiment_logs` to view the full log / line-numbered `script.py`), call "
-            "`record_failure_lesson` with the exact root_cause & lesson_learned, then fix the specific bug "
-            "and retry (up to 4 attempts total).\n"
-            "4. Never fabricate metrics; report exact observed numbers from `run_experiment`."
-        )
-        user_prompt = (
-            f"Research goal: {run_state['goal']}\n"
-            f"Execution target: {target}{env_context}{plan_context}\n"
-            "Execute the experiment and summarize observed metrics, artifacts, and any failures."
-        )
+        if repo_mode:
+            system_prompt = (
+                "You are an autonomous research engineer experimenting inside an isolated Git worktree.\n"
+                "Rules:\n"
+                f"{install_rule}"
+                "2. Inspect repository files with `repo_list_files` / `repo_search` / `repo_read_file` first, "
+                "make targeted edits via `repo_apply_patch`, then run experiments via `repo_run_command` "
+                "(save JSON metrics to `os.environ['LABCLAW_METRICS_PATH']` or `metrics.json` and PNG plots "
+                "to `os.environ['LABCLAW_EXP_DIR']/artifacts/`).\n"
+                "3. If a run fails, inspect `error_headline`, `failing_line`, `code_context`, and `stderr_tail` "
+                "(or `read_experiment_logs`), call `record_failure_lesson`, patch the bug, and retry (up to 4 runs).\n"
+                "4. Never fabricate metrics; report exact observed numbers and the archived `patch_path`."
+            )
+            user_prompt = (
+                f"Research goal: {run_state['goal']}\n"
+                f"Execution target: {target}{env_context}{repo_context}{plan_context}\n"
+                "Explore the isolated worktree, execute the experiment(s), and summarize observed metrics, "
+                "code diffs (`changes.patch`), artifacts, and any failures."
+            )
+        else:
+            system_prompt = (
+                "You are an autonomous computational researcher executing experiments cleanly and honestly.\n"
+                "Rules:\n"
+                f"{install_rule}"
+                "2. Write concise, self-contained Python scripts (~60-120 lines) that save JSON metrics to "
+                "`os.environ['LABCLAW_METRICS_PATH']` and raster `.png` plots to `os.environ['LABCLAW_EXP_DIR'] + '/artifacts/'` "
+                "(prefer `.png` over `.svg` so figures embed cleanly in `.pptx`).\n"
+                "3. If an experiment fails, inspect `error_headline`, `failing_line`, `code_context`, and `stderr_tail` "
+                "(or call `read_experiment_logs` to view the full log / line-numbered `script.py`), call "
+                "`record_failure_lesson` with the exact root_cause & lesson_learned, then fix the specific bug "
+                "and retry (up to 4 attempts total).\n"
+                "4. Never fabricate metrics; report exact observed numbers from `run_experiment`."
+            )
+            user_prompt = (
+                f"Research goal: {run_state['goal']}\n"
+                f"Execution target: {target}{env_context}{plan_context}\n"
+                "Execute the experiment and summarize observed metrics, artifacts, and any failures."
+            )
 
         loop = ResumableAgentLoop(
             repo=repo,
@@ -334,7 +545,7 @@ def build_experiment_phase(
             llm=llm,
             budget=BudgetGuard(repo, run_id, config.pricing_overrides),
             tools=registry,
-            max_turns=10,
+            max_turns=14 if repo_mode else 10,
             on_event=on_event,
         )
         summary = loop.run(system_prompt=system_prompt, user_prompt=user_prompt)

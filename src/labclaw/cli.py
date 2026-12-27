@@ -27,7 +27,12 @@ from labclaw.demo import run_offline_demo
 from labclaw.engine.orchestrator import build_state_machine
 from labclaw.engine.state_machine import RunOutcome
 from labclaw.errors import LabClawError, RemoteJobWaitingError
-from labclaw.executors import LocalVenvExecutor, SafetyDecision, SSHDetachedExecutor
+from labclaw.executors import (
+    LocalVenvExecutor,
+    RepoWorkspaceExecutor,
+    SafetyDecision,
+    SSHDetachedExecutor,
+)
 from labclaw.literature import (
     ArxivClient,
     LiteratureService,
@@ -161,7 +166,7 @@ def cmd_init(
         None,
         "--preset",
         "-p",
-        help="One-click BYOK provider preset: glm, deepseek, openai, claude, openrouter, ollama.",
+        help="One-click BYOK provider preset: glm, deepseek, gemini, qwen, openai, claude, openrouter, ollama.",
     ),
     provider: str | None = typer.Option(
         None, "--provider", help="LLM protocol override: openai_compat or anthropic."
@@ -363,6 +368,16 @@ def cmd_exp(
         "-s",
         help="Run an existing local Python script directly (zero LLM spend) locally or over SSH.",
     ),
+    repo_dir: Path | None = typer.Option(
+        None,
+        "--repo",
+        help="Existing multi-file Git/Python research repository (runs inside an isolated Git worktree).",
+    ),
+    cmd: str | None = typer.Option(
+        None,
+        "--cmd",
+        help="Direct entry command for --repo mode (e.g. 'python train.py' or 'pytest -q'; zero LLM spend).",
+    ),
     ssh: str | None = typer.Option(
         None, "--ssh", help="SSH host alias from ~/.ssh/config for detached remote execution."
     ),
@@ -371,13 +386,94 @@ def cmd_exp(
         False, "--auto-approve", "-y", help="Skip interactive confirmation for CONFIRM-level actions."
     ),
 ) -> None:
-    """Run an experiment directly (--script) or via the bounded experiment agent phase."""
+    """Run an experiment directly (--script / --repo --cmd) or via the bounded experiment agent phase."""
     paths, cfg = _require_workspace()
     ssh_host = ssh or cfg.execution.default_ssh_host
     target = f"ssh:{ssh_host}" if ssh_host else "local"
 
     with Database(paths.db_path) as db:
         repo = Repository(db)
+        if repo_dir is not None and cmd is not None:
+            src_repo = repo_dir.resolve()
+            if not src_repo.is_dir():
+                print_error(f"Repository directory not found: {src_repo}")
+                raise typer.Exit(1)
+            run = repo.create_run(
+                goal=goal,
+                target_phases=["experiment"],
+                execution_target=target,
+                max_budget_usd=max_budget or cfg.default_max_budget_usd,
+                max_steps=cfg.default_max_steps,
+                config_snapshot={**cfg.model_dump(mode="json"), "repo_path": str(src_repo), "repo_cmd": cmd},
+            )
+            repo.update_run_status(run["run_id"], status="running")
+            local_exec = LocalVenvExecutor(
+                repo=repo,
+                paths=paths,
+                config=cfg.execution,
+                auto_approve=auto_approve or cfg.execution.auto_approve,
+                confirmer=_interactive_confirmer,
+            )
+            ssh_exec = (
+                SSHDetachedExecutor(
+                    repo=repo,
+                    paths=paths,
+                    config=cfg.execution,
+                    project_name=cfg.project_name,
+                    auto_approve=auto_approve or cfg.execution.auto_approve,
+                    confirmer=_interactive_confirmer,
+                )
+                if ssh_host
+                else None
+            )
+            repo_exec = RepoWorkspaceExecutor(
+                repo=repo,
+                paths=paths,
+                config=cfg.execution,
+                local_executor=local_exec,
+                ssh_executor=ssh_exec,
+            )
+            try:
+                wt = repo_exec.prepare_worktree(run["run_id"], src_repo)
+                print_success(f"Isolated worktree ({wt.mode}): {wt.worktree_dir}")
+                res, patch_rel, _ = repo_exec.run_repo_command(
+                    run_id=run["run_id"],
+                    wt_dir=wt.worktree_dir,
+                    title=goal,
+                    command=cmd,
+                    ssh_host=ssh_host,
+                )
+            except RemoteJobWaitingError as exc:
+                repo.update_run_status(run["run_id"], status="waiting_remote")
+                print_network_pause(run["run_id"], str(exc), waiting_remote=True)
+                raise typer.Exit(3) from exc
+            except LabClawError as exc:
+                repo.update_run_status(run["run_id"], status="failed")
+                print_error(str(exc))
+                raise typer.Exit(1) from exc
+
+            repo.update_run_status(
+                run["run_id"],
+                status="completed" if res.status == "completed" else "failed",
+            )
+            if res.status == "completed":
+                patch_msg = f" | Patch={patch_rel}" if patch_rel else ""
+                print_success(
+                    f"Repo experiment {res.exp_id} completed! Metrics={res.metrics} | "
+                    f"Figures={len(res.figure_paths)}{patch_msg}"
+                )
+            else:
+                detail = f" — {res.error_headline}" if res.error_headline else ""
+                loc = f" (line {res.failing_line})" if res.failing_line else ""
+                print_error(
+                    f"Repo experiment {res.exp_id} {res.status} (exit={res.exit_code}, category={res.failure_category})"
+                    f"{loc}{detail}. Logged failure {res.failure_id}."
+                )
+                if res.code_context:
+                    console.print(f"[dim]{res.code_context}[/dim]")
+                raise typer.Exit(1)
+            return
+
         if script is not None:
             if not script.is_file():
                 print_error(f"Script file not found: {script}")
@@ -465,13 +561,23 @@ def cmd_exp(
             print_error(str(exc))
             raise typer.Exit(1) from exc
 
+        snap = cfg.model_dump(mode="json")
+        if repo_dir is not None:
+            resolved_repo = repo_dir.resolve()
+            if not resolved_repo.is_dir():
+                print_error(f"Repository directory not found: {resolved_repo}")
+                raise typer.Exit(1)
+            snap["repo_path"] = str(resolved_repo)
+            if cmd:
+                snap["repo_cmd"] = cmd
+
         outcome = sm.start_run(
             goal=goal,
             target_phases=["experiment"],
             execution_target=target,
             max_budget_usd=max_budget or cfg.default_max_budget_usd,
             max_steps=cfg.default_max_steps,
-            config_snapshot=cfg.model_dump(mode="json"),
+            config_snapshot=snap,
         )
         _render_outcome(outcome)
 
@@ -483,6 +589,16 @@ def cmd_run(
         "literature,plan,experiment,analyze",
         "--phases",
         help="Comma-separated ordered phases: literature,plan,experiment,analyze,ppt",
+    ),
+    repo_dir: Path | None = typer.Option(
+        None,
+        "--repo",
+        help="Optional existing Git/Python repository to run experiments inside an isolated Git worktree.",
+    ),
+    cmd: str | None = typer.Option(
+        None,
+        "--cmd",
+        help="Optional suggested entry command for --repo mode (e.g. 'python train.py').",
     ),
     ssh: str | None = typer.Option(
         None, "--ssh", help="SSH host alias from ~/.ssh/config for detached remote GPU experiments."
@@ -502,7 +618,18 @@ def cmd_run(
     ssh_host = ssh or cfg.execution.default_ssh_host
     target = f"ssh:{ssh_host}" if ssh_host else "local"
 
-    print_banner("Starting labclaw Research Run", f"Phases: {' -> '.join(target_phases)} | Target: {target}")
+    snap = cfg.model_dump(mode="json")
+    if repo_dir is not None:
+        resolved_repo = repo_dir.resolve()
+        if not resolved_repo.is_dir():
+            print_error(f"Repository directory not found: {resolved_repo}")
+            raise typer.Exit(1)
+        snap["repo_path"] = str(resolved_repo)
+        if cmd:
+            snap["repo_cmd"] = cmd
+
+    banner_extra = f" | Repo: {repo_dir.name}" if repo_dir is not None else ""
+    print_banner("Starting labclaw Research Run", f"Phases: {' -> '.join(target_phases)} | Target: {target}{banner_extra}")
     with Database(paths.db_path) as db:
         repo = Repository(db)
         try:
@@ -524,7 +651,7 @@ def cmd_run(
             execution_target=target,
             max_budget_usd=max_budget or cfg.default_max_budget_usd,
             max_steps=max_steps or cfg.default_max_steps,
-            config_snapshot=cfg.model_dump(mode="json"),
+            config_snapshot=snap,
         )
         _render_outcome(outcome)
 
