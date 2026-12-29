@@ -96,3 +96,64 @@ def estimate_min_input_cost(
     total_chars = sum(len(m.content) for m in messages)
     approx_tokens = max(total_chars // 4, 1)
     return round((approx_tokens * in_rate) / 1_000_000.0, 8)
+
+
+# Typical empirical (min_in, max_in, min_out, max_out) token bands per phase for --dry-run preview
+_PHASE_TOKEN_BANDS: dict[str, tuple[int, int, int, int]] = {
+    "literature": (10_000, 28_000, 1_500, 4_500),
+    "plan": (4_000, 12_000, 1_200, 3_000),
+    "experiment": (15_000, 45_000, 3_500, 10_000),
+    "analyze": (10_000, 24_000, 2_000, 5_000),
+    "ppt": (6_000, 16_000, 1_800, 4_000),
+}
+
+
+def estimate_run_cost_range(
+    phases: list[str],
+    *,
+    strong_model: str,
+    fast_model: str,
+    overrides: dict[str, PricingOverride] | None = None,
+) -> dict[str, object]:
+    """Estimate indicative token and USD cost bands for `labclaw run --dry-run` (zero API calls)."""
+    rows: list[dict[str, object]] = []
+    total_low = 0.0
+    total_high = 0.0
+    total_tok_low = 0
+    total_tok_high = 0
+    any_unknown = False
+
+    for phase in phases:
+        model = fast_model if phase == "literature" else strong_model
+        (in_rate, out_rate, _), source = resolve_pricing(model, overrides)
+        if source == "unknown_zero":
+            any_unknown = True
+        min_in, max_in, min_out, max_out = _PHASE_TOKEN_BANDS.get(phase, (8_000, 20_000, 1_500, 4_000))
+        low_usd = ((min_in * in_rate) + (min_out * out_rate)) / 1_000_000.0
+        high_usd = ((max_in * in_rate) + (max_out * out_rate)) / 1_000_000.0
+        total_low += low_usd
+        total_high += high_usd
+        total_tok_low += min_in + min_out
+        total_tok_high += max_in + max_out
+        rows.append(
+            {
+                "phase": phase,
+                "model": model,
+                "pricing_source": source,
+                "input_per_1m": in_rate,
+                "output_per_1m": out_rate,
+                "tokens_low": min_in + min_out,
+                "tokens_high": max_in + max_out,
+                "usd_low": round(low_usd, 4),
+                "usd_high": round(high_usd, 4),
+            }
+        )
+
+    return {
+        "phases": rows,
+        "tokens_low": total_tok_low,
+        "tokens_high": total_tok_high,
+        "usd_low": round(total_low, 4),
+        "usd_high": round(total_high, 4),
+        "has_unknown_pricing": any_unknown,
+    }

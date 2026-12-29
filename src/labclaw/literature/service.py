@@ -21,6 +21,7 @@ from labclaw.literature.citation_guard import (
     export_verified_bibtex,
     verify_evidence_snippet,
 )
+from labclaw.literature.crossref import CrossrefSearchClient
 from labclaw.literature.fulltext import FullTextReader, FullTextResult
 from labclaw.literature.models import (
     VERIFIED_STATUSES,
@@ -270,6 +271,11 @@ class LiteratureService:
             retry_delay=0.0 if arxiv_transport is not None else 3.0,
             transport=arxiv_transport,
         )
+        self.crossref = CrossrefSearchClient(
+            mailto=config.openalex_mailto,
+            retry_delay=0.0 if crossref_transport is not None else 1.0,
+            transport=crossref_transport,
+        )
         self.verifier = PaperVerifier(
             openalex=self.openalex,
             arxiv=self.arxiv,
@@ -289,11 +295,11 @@ class LiteratureService:
         *,
         limit_per_source: int = 8,
         verify_limit: int = 10,
-        sources: Literal["both", "openalex", "arxiv"] = "both",
+        sources: Literal["both", "openalex", "arxiv", "crossref"] = "both",
         apply_relevance_filter: bool = True,
         on_progress: Callable[[str], None] | None = None,
     ) -> list[dict]:
-        """Search OpenAlex and/or arXiv, relevance-filter, live-verify DOIs/arXiv IDs, and persist."""
+        """Search OpenAlex / arXiv (with automatic Crossref full-discipline fallback on OpenAlex 429/error)."""
 
         def _notify(msg: str) -> None:
             if on_progress is not None:
@@ -301,10 +307,13 @@ class LiteratureService:
 
         use_oa = sources in {"both", "openalex"}
         use_ax = sources in {"both", "arxiv"}
+        use_cr_direct = sources == "crossref"
         _notify(f"Searching {'OpenAlex & arXiv' if sources == 'both' else sources}...")
         oa_results: list[PaperCandidate] = []
         ax_results: list[PaperCandidate] = []
+        cr_results: list[PaperCandidate] = []
         errors: list[str] = []
+        oa_failed = False
 
         def _fetch_oa() -> list[PaperCandidate]:
             return self.openalex.search(query, limit=limit_per_source)
@@ -312,16 +321,29 @@ class LiteratureService:
         def _fetch_ax() -> list[PaperCandidate]:
             return self.arxiv.search(query, limit=limit_per_source)
 
+        def _fetch_cr() -> list[PaperCandidate]:
+            return self.crossref.search(query, limit=limit_per_source)
+
         with ThreadPoolExecutor(max_workers=2) as pool:
             f_oa = pool.submit(_fetch_oa) if use_oa else None
             f_ax = pool.submit(_fetch_ax) if use_ax else None
+            f_cr = pool.submit(_fetch_cr) if use_cr_direct else None
             if f_oa is not None:
                 try:
                     oa_results = f_oa.result()
                     _notify(f"OpenAlex returned {len(oa_results)} candidates.")
                 except NetworkInterruptedError as exc:
+                    oa_failed = True
                     errors.append(f"OpenAlex: {exc}")
-                    _notify(f"OpenAlex unavailable ({exc}); continuing with remaining source.")
+                    key_hint = (
+                        " Tip: get a free OpenAlex key at https://openalex.org/settings/api "
+                        f"and set {self.config.openalex_api_key_env} for higher limits."
+                        if "429" in str(exc) and not self.openalex.api_key
+                        else ""
+                    )
+                    _notify(
+                        f"OpenAlex unavailable ({exc}); auto-falling back to Crossref full-discipline search.{key_hint}"
+                    )
             if f_ax is not None:
                 try:
                     ax_results = f_ax.result()
@@ -329,12 +351,28 @@ class LiteratureService:
                 except NetworkInterruptedError as exc:
                     errors.append(f"arXiv: {exc}")
                     _notify(f"arXiv unavailable ({exc}); continuing with remaining source.")
+            if f_cr is not None:
+                try:
+                    cr_results = f_cr.result()
+                    _notify(f"Crossref returned {len(cr_results)} candidates.")
+                except NetworkInterruptedError as exc:
+                    errors.append(f"Crossref: {exc}")
+                    _notify(f"Crossref unavailable ({exc}).")
 
-        expected_sources = int(use_oa) + int(use_ax)
-        if not oa_results and not ax_results and len(errors) >= expected_sources and errors:
+        # Full-discipline Crossref fallback when OpenAlex rate-limits (429) or fails
+        if use_oa and (oa_failed or not oa_results) and not use_cr_direct:
+            try:
+                cr_results = self.crossref.search(query, limit=limit_per_source)
+                if cr_results:
+                    _notify(f"Crossref fallback returned {len(cr_results)} full-discipline candidates.")
+            except NetworkInterruptedError as exc:
+                errors.append(f"Crossref fallback: {exc}")
+                _notify(f"Crossref fallback unavailable ({exc}).")
+
+        if not oa_results and not ax_results and not cr_results and errors:
             raise NetworkInterruptedError("; ".join(errors))
 
-        raw_results = [*oa_results, *ax_results]
+        raw_results = [*oa_results, *cr_results, *ax_results]
         deduped_all = deduplicate_candidates(raw_results)
         if apply_relevance_filter:
             deduped, dropped = filter_and_rank_candidates(deduped_all, query, limit=verify_limit)
@@ -493,5 +531,6 @@ class LiteratureService:
     def close(self) -> None:
         self.openalex.close()
         self.arxiv.close()
+        self.crossref.close()
         self.verifier.close()
         self.fulltext.close()

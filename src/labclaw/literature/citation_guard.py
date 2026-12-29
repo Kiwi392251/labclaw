@@ -429,67 +429,107 @@ def _extract_claimed_title_from_line(line: str, raw_ident: str) -> str:
     return ""
 
 
+def _strip_bibtex_blocks(text: str) -> str:
+    """Replace balanced `@type{...}` BibTeX blocks with blank lines to preserve line numbers."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _BIB_ENTRY_HEAD_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        brace_open = text.find("{", m.start())
+        depth = 1
+        i = brace_open + 1
+        while i < n and depth > 0:
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+            i += 1
+        # Preserve newlines so line numbers stay accurate for remaining citations
+        out.append("\n" * text[m.start() : i].count("\n"))
+        pos = i
+    return "".join(out)
+
+
 def verify_external_file(
     path: Path,
     *,
     verifier: PaperVerifier,
     verify_online: bool = True,
 ) -> dict[str, Any]:
-    """Audit citations (DOIs, arXiv IDs, BibTeX entries) in an external .bib/.tex/.md/.txt file."""
+    """Audit EVERY citation (DOIs, arXiv IDs, BibTeX entries) in a .bib/.tex/.md/.txt file.
+
+    Never drops duplicate-DOI occurrences across entries/lines: each occurrence is independently
+    checked for title consistency while PaperVerifier caches underlying registry lookups.
+    """
     text = path.read_text(encoding="utf-8", errors="replace")
     suffix = path.suffix.lower()
 
-    candidates: list[tuple[str, PaperCandidate]] = []
-    seen_ids: set[str] = set()
+    candidates: list[tuple[str, int | None, PaperCandidate]] = []
+    ref_counts: dict[str, int] = {}
 
-    if suffix == ".bib" or _BIB_ENTRY_HEAD_RE.search(text):
+    def _unique_ref(base_ref: str) -> str:
+        cnt = ref_counts.get(base_ref, 0) + 1
+        ref_counts[base_ref] = cnt
+        return base_ref if cnt == 1 else f"{base_ref} (#{cnt})"
+
+    has_bibtex = suffix == ".bib" or bool(_BIB_ENTRY_HEAD_RE.search(text))
+    if has_bibtex:
         for entry in parse_bibtex_entries(text):
-            e_doi = entry.get("doi")
-            e_ax = entry.get("arxiv_id")
-            if e_doi:
-                seen_ids.add(f"doi:{e_doi}")
-            if e_ax:
-                seen_ids.add(f"arxiv:{e_ax}")
             candidates.append(
                 (
-                    str(entry["paper_id"]),
+                    _unique_ref(str(entry["paper_id"])),
+                    None,
                     PaperCandidate(
                         title=str(entry.get("title") or ""),
                         authors=list(entry.get("authors") or []),
                         year=entry.get("year"),
                         venue=entry.get("venue"),
-                        doi=e_doi,
-                        arxiv_id=e_ax,
+                        doi=entry.get("doi"),
+                        arxiv_id=entry.get("arxiv_id"),
                     ),
                 )
             )
 
     if suffix != ".bib":
-        for line in text.splitlines():
+        scan_text = _strip_bibtex_blocks(text) if has_bibtex else text
+        for line_no, line in enumerate(scan_text.splitlines(), start=1):
             if not line.strip():
                 continue
+            # Deduplicate only within the SAME line (e.g. `[10.1038/x](https://doi.org/10.1038/x)`),
+            # never across separate lines so wrong-title duplicates are always surfaced!
+            line_seen: set[str] = set()
             for raw_doi in dict.fromkeys(_RAW_DOI_RE.findall(line)):
                 norm = normalize_doi(raw_doi)
-                if norm and f"doi:{norm}" not in seen_ids:
-                    seen_ids.add(f"doi:{norm}")
+                if norm and f"doi:{norm}" not in line_seen:
+                    line_seen.add(f"doi:{norm}")
                     claimed_title = _extract_claimed_title_from_line(line, raw_doi)
-                    candidates.append((f"doi:{norm}", PaperCandidate(title=claimed_title, doi=norm)))
+                    candidates.append(
+                        (_unique_ref(f"doi:{norm}"), line_no, PaperCandidate(title=claimed_title, doi=norm))
+                    )
             for raw_ax in dict.fromkeys(_RAW_ARXIV_RE.findall(line)):
                 norm_ax = normalize_arxiv_id(raw_ax)
-                if norm_ax and f"arxiv:{norm_ax}" not in seen_ids:
-                    seen_ids.add(f"arxiv:{norm_ax}")
+                if norm_ax and f"arxiv:{norm_ax}" not in line_seen:
+                    line_seen.add(f"arxiv:{norm_ax}")
                     claimed_title = _extract_claimed_title_from_line(line, raw_ax)
-                    candidates.append((f"arXiv:{norm_ax}", PaperCandidate(title=claimed_title, arxiv_id=norm_ax)))
+                    candidates.append(
+                        (_unique_ref(f"arXiv:{norm_ax}"), line_no, PaperCandidate(title=claimed_title, arxiv_id=norm_ax))
+                    )
 
     items: list[dict[str, Any]] = []
     counts = {"verified": 0, "retracted": 0, "mismatch": 0, "unverified": 0}
-    for ref_label, cand in candidates:
+    for ref_label, line_no, cand in candidates:
         if not verify_online:
             status = "local_unverified"
             counts["unverified"] += 1
             items.append(
                 {
                     "ref": ref_label,
+                    "line": line_no,
                     "title": cand.title,
                     "claimed_title": cand.title or None,
                     "doi": cand.doi,
@@ -513,6 +553,7 @@ def verify_external_file(
         items.append(
             {
                 "ref": ref_label,
+                "line": line_no,
                 "title": cand.title or ver.matched_title or "",
                 "claimed_title": cand.title or None,
                 "doi": ver.canonical_doi or cand.doi,

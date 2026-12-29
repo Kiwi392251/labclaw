@@ -84,6 +84,9 @@ def create_http_client(**kwargs: Any) -> httpx.Client:
 
         _warn_once(
             f"direct:{sorted(env_snapshot.items())}",
-            f"Ignoring invalid/unsupported proxy environment variable ({exc}); falling back to direct connection.",
+            (
+                f"Ignoring invalid/unsupported proxy env var ({exc}); falling back to direct connection. "
+                "Tip: if using Clash/V2Ray, set HTTP_PROXY=http://127.0.0.1:<port>."
+            ),
         )
         return httpx.Client(trust_env=False, **fallback_kwargs)

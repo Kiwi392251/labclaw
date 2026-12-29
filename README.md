@@ -132,7 +132,24 @@ labclaw lit "kv cache compression" --top-k 3 --no-llm --format gbt7714
 labclaw exp "Test 4-bit KV quant" --repo ./my-pytorch-repo --cmd "python eval.py"
 labclaw run "Optimize KV quantization recall on LongBench" \
   --repo ./my-pytorch-repo --max-budget 0.30 --auto-approve --ppt
+```
 
+<details>
+<summary><strong>Verified live <code>--repo</code> multi-file edit trace (GLM-5.3-Flash, 1m 03s, $0.0066 total spend)</strong></summary>
+
+```text
+Baseline (`python eval.py` before agent):  recall_acc=0.1588 | output_mse=0.9595 | kv_memory_ratio=0.25
+Agent actions inside isolated Git worktree:
+  - Read 5 repo files (`src/config.py`, `src/eviction.py`, `src/benchmark.py`, `eval.py`, `tests/test_eviction.py`)
+  - Patched BOTH `src/config.py` (KEEP_SINK_TOKENS=4, SCORING_MODE="attn_value") and `src/eviction.py` (attn * ||v||)
+  - Executed `python eval.py` -> recall_acc=0.9448 (+0.786), output_mse=0.0031 (-99.7%), speedup=4.0x
+  - Exported clean 2-file `changes.patch` (`git apply --check` PASSED; original repo `git diff` 100% clean)
+  - Generated 6-slide 16:9 group-meeting `.pptx` + editable `.spec.json` | Total spend: $0.0066 / $0.30
+```
+
+</details>
+
+```bash
 # Or full 5-phase autonomous standalone workflow (literature -> plan -> experiment -> analyze -> ppt)
 labclaw run "Compare KV cache retention ratios on synthetic recall & latency" \
   --max-budget 0.20 --auto-approve --ppt
@@ -165,9 +182,9 @@ labclaw run "Sweep sparse retention ratios on 32k context" \
 | `labclaw verify <FILE>` | Live-audit DOIs, arXiv IDs & BibTeX entries for fabrications, mismatches & retractions (`--json`) |
 | `labclaw mcp` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio (`--cwd`) |
 | `labclaw init` | Initialize a `.labclaw/` BYOK workspace (`--preset glm\|deepseek\|gemini\|qwen\|openai\|claude\|openrouter\|ollama`) |
-| `labclaw lit "<query>"` | Free OpenAlex/arXiv search, DOI/retraction verification & HTML/PDF reading (`--no-llm`, `--format`) |
+| `labclaw lit "<query>"` | Free OpenAlex/arXiv retrieval (+ automatic Crossref full-discipline fallback on 429), DOI/retraction verification & HTML/PDF reading (`--no-llm`, `--format`) |
 | `labclaw exp "<title>"` | Run standalone script (`--script`) or isolated Git worktree repo experiment (`--repo`, `--cmd`, `--ssh`) |
-| `labclaw run "<goal>"` | Staged 5-phase autonomous research loop (`--repo`, `--ssh`, `--max-budget`, `--ppt`) |
+| `labclaw run "<goal>"` | Staged 5-phase autonomous research loop (`--repo`, `--ssh`, `--max-budget`, `--dry-run`, `--ppt`) |
 | `labclaw resume [run_id]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses (`--max-budget`, `--skip-phase`) |
 | `labclaw status` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures (`--run`, `--failures`) |
 | `labclaw ppt` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence (`--days`, `--theme`, `--cite-style`, `--template`) |

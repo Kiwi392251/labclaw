@@ -675,3 +675,110 @@ def test_verify_external_markdown_detects_title_mismatch_and_arxiv_doi_fallback(
     assert by_ref["doi:10.48550/arxiv.1706.03762"]["status"] == "mismatch"
     assert by_ref["arXiv:1706.03762"]["status"] == "verified_arxiv"
     assert by_ref["doi:10.1038/s41586-020-2649-2"]["status"] == "verified_doi"
+
+
+def test_verify_preserves_duplicate_doi_entries_and_caches_registry_lookup(tmp_path: Path) -> None:
+    """Duplicate DOI across valid + mismatched entries must NEVER swallow the mismatched entry."""
+    from labclaw.literature.arxiv import ArxivClient
+    from labclaw.literature.citation_guard import verify_external_file
+    from labclaw.literature.openalex import OpenAlexClient
+    from labclaw.literature.verifier import PaperVerifier
+
+    md_file = tmp_path / "dup_doi.md"
+    md_file.write_text(
+        """# Paper Draft
+
+- "Highly accurate protein structure prediction with AlphaFold" (DOI: 10.1038/s41586-021-03819-2)
+- "Completely Wrong Paper About Underwater Basket Weaving" (DOI: 10.1038/s41586-021-03819-2)
+""",
+        encoding="utf-8",
+    )
+
+    crossref_calls = {"count": 0}
+
+    def crossref_handler(request: httpx.Request) -> httpx.Response:
+        crossref_calls["count"] += 1
+        return httpx.Response(
+            200,
+            json={"message": {"title": ["Highly accurate protein structure prediction with AlphaFold"]}},
+        )
+
+    oa = OpenAlexClient(retry_delay=0.0, transport=httpx.MockTransport(lambda req: httpx.Response(404, json={})))
+    ax = ArxivClient(retry_delay=0.0, transport=httpx.MockTransport(lambda req: httpx.Response(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")))
+    verifier = PaperVerifier(openalex=oa, arxiv=ax, crossref_transport=httpx.MockTransport(crossref_handler))
+    report = verify_external_file(md_file, verifier=verifier, verify_online=True)
+    verifier.close()
+    oa.close()
+    ax.close()
+
+    assert report["total"] == 2
+    assert report["verified"] == 1
+    assert report["mismatch"] == 1
+    assert report["ok"] is False
+    # Registry lookup cached so duplicate DOI only hit Crossref once!
+    assert crossref_calls["count"] == 1
+    assert report["items"][0]["status"] == "verified_doi"
+    assert report["items"][1]["status"] == "mismatch"
+
+
+def test_openalex_429_falls_back_to_crossref_full_discipline_search(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    """When OpenAlex returns 429 and arXiv has 0 hits (non-CS topic), Crossref search rescues retrieval."""
+    from labclaw.config import LiteratureConfig
+    from labclaw.literature.service import LiteratureService
+
+    def crossref_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/works":
+            return httpx.Response(
+                200,
+                json={
+                    "message": {
+                        "items": [
+                            {
+                                "DOI": "10.1080/02640414.2020.1750001",
+                                "title": ["Stand up paddleboarding stroke efficiency and pacing strategy"],
+                                "author": [{"given": "Jane", "family": "Schram"}],
+                                "published-print": {"date-parts": [[2020]]},
+                                "container-title": ["Journal of Sports Sciences"],
+                                "abstract": "<jats:p>We analyze stand up paddleboarding stroke efficiency across cadences.</jats:p>",
+                                "is-referenced-by-count": 42,
+                            }
+                        ]
+                    }
+                },
+            )
+        if "10.1080/02640414.2020.1750001" in request.url.path:
+            return httpx.Response(
+                200,
+                json={"message": {"title": ["Stand up paddleboarding stroke efficiency and pacing strategy"]}},
+            )
+        return httpx.Response(404, json={})
+
+    progress_msgs: list[str] = []
+    svc = LiteratureService(
+        repo=repo,
+        paths=workspace,
+        config=LiteratureConfig(),
+        openalex_transport=httpx.MockTransport(lambda req: httpx.Response(429, json={"error": "rate limit"})),
+        arxiv_transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")
+        ),
+        crossref_transport=httpx.MockTransport(crossref_handler),
+    )
+    try:
+        papers = svc.search_and_verify(
+            "stand up paddleboarding stroke efficiency",
+            limit_per_source=5,
+            verify_limit=5,
+            sources="both",
+            on_progress=progress_msgs.append,
+        )
+    finally:
+        svc.close()
+
+    assert len(papers) == 1
+    assert papers[0]["verification_status"] == "verified_doi"
+    assert papers[0]["doi"] == "10.1080/02640414.2020.1750001"
+    assert any("Crossref" in m for m in progress_msgs)
+    assert any("OPENALEX_API_KEY" in m for m in progress_msgs)

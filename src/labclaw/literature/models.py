@@ -32,7 +32,7 @@ class PaperCandidate(BaseModel):
     citation_count: int | None = None
     is_retracted: bool = False
     retraction_detail: str | None = None
-    source: Literal["openalex", "arxiv", "both"] = "openalex"
+    source: Literal["openalex", "arxiv", "crossref", "both"] = "openalex"
 
 
 class VerificationResult(BaseModel):

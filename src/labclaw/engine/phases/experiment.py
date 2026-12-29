@@ -40,7 +40,7 @@ def build_experiment_phase(
         attempts = {"count": 0}
         max_script_attempts = 4
         install_calls = {"count": 0}
-        max_install_calls = 2
+        max_install_calls = 3
 
         def _tool_install_packages(args: dict[str, Any]) -> dict[str, Any]:
             if is_ssh:

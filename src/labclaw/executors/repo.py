@@ -419,7 +419,12 @@ class RepoWorkspaceExecutor:
             if untracked.returncode == 0:
                 for rel in [ln.strip() for ln in untracked.stdout.splitlines() if ln.strip()]:
                     rel_p = Path(rel)
-                    if _is_sensitive_path(rel_p) or rel_p.suffix.lower() in FIGURE_EXTENSIONS:
+                    if (
+                        _is_sensitive_path(rel_p)
+                        or rel_p.suffix.lower() in FIGURE_EXTENSIONS
+                        or rel_p.suffix.lower() in {".log", ".err", ".out", ".pyc"}
+                        or rel_p.name.lower() in {"metrics.json", "results.json", "stdout.log", "stderr.log"}
+                    ):
                         continue
                     fpath = wt_dir / rel_p
                     try:

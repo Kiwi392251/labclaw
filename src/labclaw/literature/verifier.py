@@ -41,14 +41,22 @@ class PaperVerifier:
             transport=crossref_transport,
             follow_redirects=True,
         )
+        # In-memory lookup caches so duplicate DOIs/arXiv IDs only hit remote registries once
+        # while still evaluating title_similarity independently for every input citation!
+        self._crossref_cache: dict[str, tuple[str | None, bool, str | None]] = {}
+        self._openalex_cache: dict[str, PaperCandidate | None] = {}
+        self._arxiv_cache: dict[str, PaperCandidate | None] = {}
 
     def _lookup_crossref_meta(self, doi: str) -> tuple[str | None, bool, str | None]:
         """Return (title, is_retracted, retraction_detail) from Crossref Works API."""
+        if doi in self._crossref_cache:
+            return self._crossref_cache[doi]
         try:
             resp = self._crossref.get(f"{CROSSREF_WORKS_URL}/{doi}")
         except httpx.HTTPError:
             return None, False, None
         if resp.status_code != 200:
+            self._crossref_cache[doi] = (None, False, None)
             return None, False, None
         msg = (resp.json() or {}).get("message") or {}
         titles = msg.get("title") or []
@@ -70,7 +78,9 @@ class PaperVerifier:
             if isinstance(rel, dict) and rel.get("is-retracted-by"):
                 retracted = True
                 retraction_note = "Crossref relation: is-retracted-by notice present."
-        return title, retracted, retraction_note
+        result = (title, retracted, retraction_note)
+        self._crossref_cache[doi] = result
+        return result
 
     def verify(
         self,
@@ -146,10 +156,14 @@ class PaperVerifier:
                 )
 
             # 2) OpenAlex DOI fallback (covers DataCite / arXiv 10.48550 DOIs & retraction status)
-            try:
-                oa_hit = self.openalex.lookup_doi(doi)
-            except NetworkInterruptedError:
-                oa_hit = None
+            if doi in self._openalex_cache:
+                oa_hit = self._openalex_cache[doi]
+            else:
+                try:
+                    oa_hit = self.openalex.lookup_doi(doi)
+                    self._openalex_cache[doi] = oa_hit
+                except NetworkInterruptedError:
+                    oa_hit = None
             if oa_hit and oa_hit.is_retracted:
                 return VerificationResult(
                     status="retracted",
@@ -211,10 +225,15 @@ class PaperVerifier:
                 base_ax = normalize_arxiv_id(arxiv_id, strip_version=True) or arxiv_id
                 ax_hit = arxiv_prefetched.get(arxiv_id.lower()) or arxiv_prefetched.get(base_ax.lower())
             if ax_hit is None:
-                try:
-                    ax_hit = self.arxiv.lookup_by_id(arxiv_id)
-                except NetworkInterruptedError:
-                    ax_hit = None
+                ax_key = (normalize_arxiv_id(arxiv_id, strip_version=True) or arxiv_id).lower()
+                if ax_key in self._arxiv_cache:
+                    ax_hit = self._arxiv_cache[ax_key]
+                else:
+                    try:
+                        ax_hit = self.arxiv.lookup_by_id(arxiv_id)
+                        self._arxiv_cache[ax_key] = ax_hit
+                    except NetworkInterruptedError:
+                        ax_hit = None
             if ax_hit and ax_hit.title:
                 if not candidate.title.strip():
                     return VerificationResult(

@@ -43,8 +43,9 @@ class LLMModelConfig(BaseModel):
             return os.environ.get("LABCLAW_API_KEY", "local-no-key")
         raise ConfigError(
             f"Missing API key in environment variable '{self.api_key_env}' "
-            f"for provider '{self.provider}' (model '{self.model}'). "
-            f"Export {self.api_key_env}=<your-key> before running."
+            f"for provider '{self.provider}' (model '{self.model}').\n"
+            f"Next step: run `export {self.api_key_env}=\"<your-api-key>\"` and retry "
+            "(or use zero-cost mode: `labclaw weekly .`, `labclaw demo`, or `labclaw lit \"<query>\" --no-llm`)."
         )
 
     def resolved_base_url(self) -> str:
@@ -197,8 +198,10 @@ def find_workspace_root(start: Path | None = None) -> Path:
         ):
             return candidate
     raise WorkspaceNotFoundError(
-        f"No labclaw workspace found in '{current}' or parent directories. "
-        "Run `labclaw init` to initialize a research project workspace."
+        f"No labclaw workspace found in '{current}' or parent directories.\n"
+        "Next step: want a group-meeting PPT directly from this folder with zero setup? "
+        "Run `labclaw weekly . --lang zh`. "
+        "Starting a managed multi-phase study here? Run `labclaw init` first."
     )
 
 

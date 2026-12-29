@@ -9,6 +9,7 @@ from labclaw.literature.citation_guard import (
     verify_evidence_snippet,
     verify_external_file,
 )
+from labclaw.literature.crossref import CrossrefSearchClient
 from labclaw.literature.fulltext import FullTextReader, parse_arxiv_html_to_markdown
 from labclaw.literature.models import (
     CiteStyle,
@@ -23,6 +24,7 @@ from labclaw.literature.verifier import PaperVerifier
 __all__ = [
     "ArxivClient",
     "CiteStyle",
+    "CrossrefSearchClient",
     "FullTextReader",
     "LiteratureService",
     "OpenAlexClient",

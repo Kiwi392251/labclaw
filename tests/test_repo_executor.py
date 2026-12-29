@@ -285,3 +285,157 @@ def test_experiment_phase_repo_mode_and_cli_direct_repo_cmd(
     )
     assert cli_res.exit_code == 0, cli_res.output
     assert "0.8" in cli_res.output
+
+
+def test_end_to_end_multi_file_repo_edit_clean_patch_and_pptx_pipeline(
+    repo: Repository, workspace: WorkspacePaths, tmp_path: Path
+) -> None:
+    """Verify full multi-file `--repo` loop: read 2 files -> patch 2 files -> run -> git apply --check -> PPTX."""
+    from labclaw.engine.orchestrator import build_state_machine
+
+    user_repo = tmp_path / "e2e_multi_file_repo"
+    _create_multi_file_git_repo(user_repo)
+    # Add a second config module imported by train.py to test genuine multi-file edits
+    (user_repo / "src" / "config.py").write_text("SINK_TOKENS = 0\nQUANT_BITS = 16\n", encoding="utf-8")
+    (user_repo / "train.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "from src.algo import compute_recall\n"
+        "from src.config import SINK_TOKENS, QUANT_BITS\n"
+        "s = compute_recall(0.5) + (0.05 if SINK_TOKENS >= 4 and QUANT_BITS == 4 else 0.0)\n"
+        "Path('metrics.json').write_text(json.dumps({'recall_acc': round(s, 4), 'quant_bits': QUANT_BITS}))\n"
+        "print(f'recall_acc={s:.4f}')\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Researcher",
+        "GIT_AUTHOR_EMAIL": "r@lab.edu",
+        "GIT_COMMITTER_NAME": "Researcher",
+        "GIT_COMMITTER_EMAIL": "r@lab.edu",
+    }
+    subprocess.run(["git", "-C", str(user_repo), "add", "-A"], check=True, env=env)
+    subprocess.run(["git", "-C", str(user_repo), "commit", "-q", "-m", "add multi-file config"], check=True, env=env)
+
+    cfg = load_config(workspace.root)
+    local_exec = LocalVenvExecutor(repo=repo, paths=workspace, config=cfg.execution, auto_approve=True)
+    ssh_exec = SSHDetachedExecutor(
+        repo=repo, paths=workspace, config=cfg.execution, project_name=cfg.project_name, auto_approve=True
+    )
+
+    class _MultiFileRepoLLM:
+        provider = "openai_compat"
+        model = "gpt-4o-mini"
+
+        def __init__(self) -> None:
+            self.step = 0
+
+        def complete(self, messages, *, tools=None, json_mode=False) -> LLMResponse:
+            self.step += 1
+            if tools:
+                if self.step == 1:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(id="c1", name="repo_read_file", arguments={"path": "src/algo.py"}),
+                            ToolCall(id="c2", name="repo_read_file", arguments={"path": "src/config.py"}),
+                        ],
+                        usage=TokenUsage(prompt_tokens=80, completion_tokens=30),
+                        model="gpt-4o-mini",
+                        provider="openai_compat",
+                    )
+                if self.step == 2:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="c3",
+                                name="repo_apply_patch",
+                                arguments={
+                                    "path": "src/algo.py",
+                                    "old_text": "return round(0.70 + 0.20 * retention, 4)",
+                                    "new_text": "return round(0.79 + 0.20 * retention, 4)",
+                                },
+                            ),
+                            ToolCall(
+                                id="c4",
+                                name="repo_apply_patch",
+                                arguments={
+                                    "path": "src/config.py",
+                                    "old_text": "SINK_TOKENS = 0\nQUANT_BITS = 16",
+                                    "new_text": "SINK_TOKENS = 4\nQUANT_BITS = 4",
+                                },
+                            ),
+                        ],
+                        usage=TokenUsage(prompt_tokens=100, completion_tokens=40),
+                        model="gpt-4o-mini",
+                        provider="openai_compat",
+                    )
+                if self.step == 3:
+                    return LLMResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="c5",
+                                name="repo_run_command",
+                                arguments={"title": "INT4 + Sinks Multi-File Eval", "command": "python train.py"},
+                            )
+                        ],
+                        usage=TokenUsage(prompt_tokens=100, completion_tokens=30),
+                        model="gpt-4o-mini",
+                        provider="openai_compat",
+                    )
+                return LLMResponse(
+                    content="Edited src/algo.py and src/config.py in isolated worktree; recall_acc reached 0.94.",
+                    usage=TokenUsage(prompt_tokens=90, completion_tokens=25),
+                    model="gpt-4o-mini",
+                    provider="openai_compat",
+                )
+            return LLMResponse(
+                content="# Research Summary\n\nMulti-file repo patch improved recall_acc to 0.94.",
+                usage=TokenUsage(prompt_tokens=90, completion_tokens=25),
+                model="gpt-4o-mini",
+                provider="openai_compat",
+            )
+
+    sm = build_state_machine(
+        repo=repo,
+        paths=workspace,
+        config=cfg,
+        strong_llm=_MultiFileRepoLLM(),
+        fast_llm=_MultiFileRepoLLM(),
+        local_executor=local_exec,
+        ssh_executor=ssh_exec,
+        ppt_use_llm=False,
+    )
+    outcome = sm.start_run(
+        goal="Improve KV recall across src/algo.py and src/config.py",
+        target_phases=["experiment", "analyze", "ppt"],
+        config_snapshot={**cfg.model_dump(mode="json"), "repo_path": str(user_repo), "repo_cmd": "python train.py"},
+    )
+    assert outcome.status == "completed"
+
+    # 1) Main repo MUST remain 100% untouched
+    assert "0.70 + 0.20" in (user_repo / "src" / "algo.py").read_text(encoding="utf-8")
+    assert "QUANT_BITS = 16" in (user_repo / "src" / "config.py").read_text(encoding="utf-8")
+
+    # 2) Generated changes.patch MUST contain ONLY code edits (no metrics.json!) and pass `git apply --check`
+    exps = repo.list_experiments(run_id=outcome.run_id)
+    assert len(exps) == 1
+    assert exps[0]["metrics"]["recall_acc"] == 0.94
+    patch_file = workspace.root / exps[0]["workdir"] / "changes.patch"
+    assert patch_file.is_file()
+    patch_txt = patch_file.read_text(encoding="utf-8")
+    assert "src/algo.py" in patch_txt and "src/config.py" in patch_txt
+    assert "metrics.json" not in patch_txt
+    apply_check = subprocess.run(
+        ["git", "-C", str(user_repo), "apply", "--check", str(patch_file)],
+        capture_output=True,
+        text=True,
+    )
+    assert apply_check.returncode == 0, apply_check.stderr
+
+    # 3) PPTX + editable .spec.json both generated cleanly!
+    pptx_files = list(workspace.reports_dir.glob("group_meeting_*.pptx"))
+    assert len(pptx_files) == 1
+    assert pptx_files[0].with_suffix(".spec.json").is_file()

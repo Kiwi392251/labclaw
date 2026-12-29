@@ -10,7 +10,7 @@ from labclaw.llm.anthropic import AnthropicAdapter
 from labclaw.llm.base import LLMClient
 from labclaw.llm.budget import BudgetGuard
 from labclaw.llm.openai_compat import OpenAICompatAdapter
-from labclaw.llm.pricing import calculate_cost, resolve_pricing
+from labclaw.llm.pricing import calculate_cost, estimate_run_cost_range, resolve_pricing
 from labclaw.llm.types import LLMResponse, Message, TokenUsage, ToolCall, ToolDef
 
 
@@ -40,5 +40,6 @@ __all__ = [
     "ToolDef",
     "build_llm_client",
     "calculate_cost",
+    "estimate_run_cost_range",
     "resolve_pricing",
 ]

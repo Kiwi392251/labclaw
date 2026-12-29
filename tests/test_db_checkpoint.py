@@ -216,3 +216,22 @@ def test_cli_status_runs_cleanly(workspace: WorkspacePaths, monkeypatch: pytest.
     assert result.exit_code == 0, result.output
     assert run["run_id"] in result.output
     assert "Status" in result.output and "test run" in result.output
+
+
+def test_cli_run_dry_run_previews_cost_without_api_key_and_friendly_errors(
+    workspace: WorkspacePaths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.chdir(workspace.root)
+
+    dry = runner.invoke(app, ["run", "Test KV compression", "--ppt", "--dry-run"])
+    assert dry.exit_code == 0, dry.output
+    assert "0 API calls made" in dry.output
+    assert "Estimated total" in dry.output
+
+    # Friendly guidance when running inside a directory without .labclaw workspace
+    empty_dir = tmp_path / "no_ws"
+    empty_dir.mkdir()
+    with pytest.raises(WorkspaceNotFoundError) as exc_info:
+        find_workspace_root(empty_dir)
+    assert "labclaw weekly ." in str(exc_info.value)

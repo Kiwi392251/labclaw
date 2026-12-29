@@ -41,7 +41,7 @@ from labclaw.literature import (
     format_citation,
     verify_external_file,
 )
-from labclaw.llm import build_llm_client
+from labclaw.llm import build_llm_client, estimate_run_cost_range
 from labclaw.mcp_server import LabClawMCPServer
 from labclaw.ppt import (
     aggregate_weekly_evidence,
@@ -265,8 +265,8 @@ def cmd_lit(
     paths, cfg = _require_workspace()
     k = top_k or cfg.literature.default_top_k
     chosen_source = source.strip().lower()
-    if chosen_source not in {"both", "openalex", "arxiv"}:
-        print_error(f"Invalid --source '{source}'. Choose one of: both, openalex, arxiv.")
+    if chosen_source not in {"both", "openalex", "arxiv", "crossref"}:
+        print_error(f"Invalid --source '{source}'. Choose one of: both, openalex, arxiv, crossref.")
         raise typer.Exit(1)
     chosen_format = output_format.strip().lower()
     if chosen_format not in {"table", "gbt7714", "apa7", "ieee", "bibtex"}:
@@ -608,6 +608,11 @@ def cmd_run(
     max_budget: float | None = typer.Option(None, "--max-budget", help="Hard USD budget cap."),
     max_steps: int | None = typer.Option(None, "--max-steps", help="Maximum LLM step ceiling."),
     ppt: bool = typer.Option(False, "--ppt", help="Append weekly academic PPTX generation phase at the end."),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview planned phases, model rates, estimated token/USD range, and budget cap without calling any LLM.",
+    ),
     auto_approve: bool = typer.Option(
         False, "--auto-approve", "-y", help="Approve CONFIRM-level actions without interactive prompts."
     ),
@@ -619,6 +624,47 @@ def cmd_run(
         target_phases.append("ppt")
     ssh_host = ssh or cfg.execution.default_ssh_host
     target = f"ssh:{ssh_host}" if ssh_host else "local"
+    budget_cap = max_budget or cfg.default_max_budget_usd
+    step_cap = max_steps or cfg.default_max_steps
+
+    if dry_run:
+        est = estimate_run_cost_range(
+            target_phases,
+            strong_model=cfg.strong_model.model,
+            fast_model=cfg.get_fast_model().model,
+            overrides=cfg.pricing_overrides,
+        )
+        print_banner("LabClaw Run Dry-Run Preview (Zero API Calls)", goal)
+        dt = Table(title=f"Target: {target} | Hard Budget Cap: ${budget_cap:.2f} | Max Steps: {step_cap}")
+        dt.add_column("Phase", style="cyan")
+        dt.add_column("Model")
+        dt.add_column("Rate ($/1M in/out)", justify="right")
+        dt.add_column("Est. Tokens", justify="right")
+        dt.add_column("Est. Cost (USD)", justify="right")
+        for row in est["phases"]:  # type: ignore[index]
+            dt.add_row(
+                str(row["phase"]),
+                str(row["model"]),
+                f"${row['input_per_1m']:.2f} / ${row['output_per_1m']:.2f}",
+                f"{row['tokens_low'] // 1000}k–{row['tokens_high'] // 1000}k",
+                f"${row['usd_low']:.4f}–${row['usd_high']:.4f}",
+            )
+        console.print(dt)
+        print_success(
+            f"Estimated total: {est['tokens_low'] // 1000}k–{est['tokens_high'] // 1000}k tokens "  # type: ignore[operator]
+            f"(~${est['usd_low']:.4f}–${est['usd_high']:.4f} USD; hard stop at ${budget_cap:.2f})."
+        )
+        if est["has_unknown_pricing"]:
+            print_warning(
+                "One or more models are not in the built-in pricing table; add [pricing_overrides] in .labclaw/config.toml for exact USD tracking."
+            )
+        if not os.environ.get(cfg.strong_model.api_key_env):
+            print_warning(
+                f"API key env '{cfg.strong_model.api_key_env}' is not set yet. "
+                f"Run `export {cfg.strong_model.api_key_env}=\"<your-key>\"` before starting the real run."
+            )
+        print_success("Dry run complete — 0 API calls made, $0.00 spent.")
+        return
 
     snap = cfg.model_dump(mode="json")
     if repo_dir is not None:
@@ -1012,6 +1058,18 @@ def cmd_verify(
         console.print(table)
 
     if not offline and not report["ok"] and report["total"] > 0:
+        if not as_json:
+            problems: list[str] = []
+            if report["retracted"]:
+                problems.append(f"{report['retracted']} retracted paper(s)")
+            if report["mismatch"]:
+                problems.append(f"{report['mismatch']} title/DOI mismatch(es)")
+            if report["unverified"]:
+                problems.append(f"{report['unverified']} unverified/non-existent ID(s)")
+            print_error(
+                f"Citation audit flagged {', '.join(problems)} out of {report['total']} entries. "
+                "Next step: fix or remove the highlighted rows above before presenting or submitting."
+            )
         raise typer.Exit(1)
 
 
@@ -1174,6 +1232,17 @@ def cmd_config_doctor() -> None:
             "[green]OK[/green]" if fkey_set else "[yellow]KEY MISSING[/yellow]",
             f"{cfg.fast_model.provider}:{cfg.fast_model.model} (env={cfg.fast_model.api_key_env})",
         )
+    oa_env = cfg.literature.openalex_api_key_env
+    oa_set = bool(os.environ.get(oa_env))
+    table.add_row(
+        "OpenAlex key",
+        "[green]OK[/green]" if oa_set else "[dim]OPTIONAL[/dim]",
+        (
+            f"env={oa_env} (higher rate limits active)"
+            if oa_set
+            else f"Unset (auto Crossref/arXiv fallback active; free key: https://openalex.org/settings/api -> export {oa_env}=...)"
+        ),
+    )
     for binary in ("ssh", "rsync", "scp", "uv"):
         found = shutil.which(binary)
         if binary == "rsync" and not found:
