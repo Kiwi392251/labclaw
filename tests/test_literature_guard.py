@@ -590,3 +590,88 @@ def test_relevance_filter_rejects_broad_llm_noise_like_yiddish_and_arabic_models
     assert any("H2O" in t for t in titles)
     assert any("KVQuant" in t for t in titles)
     assert all("Yiddish" not in t and "Arabic" not in t and "CPU Cache" not in t for t in titles)
+
+
+def test_http_client_handles_malformed_and_socks_proxy_env_vars(monkeypatch) -> None:
+    from labclaw.http import create_http_client
+
+    # 1) Scheme-less host:port proxy -> normalized to http:// without traceback
+    monkeypatch.setenv("HTTP_PROXY", "127.0.0.1:7890")
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    c1 = create_http_client(timeout=5.0)
+    c1.close()
+
+    # 2) Unsupported socks5h proxy without socksio + valid HTTP_PROXY -> salvages HTTP proxy cleanly
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+    monkeypatch.setenv("ALL_PROXY", "socks5h://127.0.0.1:7891")
+    c2 = create_http_client(timeout=5.0)
+    c2.close()
+
+    # 3) Completely invalid proxy URL -> falls back to direct connection cleanly
+    monkeypatch.setenv("HTTP_PROXY", "not-a-valid-scheme://???")
+    monkeypatch.setenv("HTTPS_PROXY", "bad-proxy-value")
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:7891")
+    c3 = create_http_client(timeout=5.0)
+    c3.close()
+
+
+def test_verify_external_markdown_detects_title_mismatch_and_arxiv_doi_fallback(tmp_path: Path) -> None:
+    from labclaw.literature.arxiv import ArxivClient
+    from labclaw.literature.citation_guard import verify_external_file
+    from labclaw.literature.openalex import OpenAlexClient
+    from labclaw.literature.verifier import PaperVerifier
+
+    md_file = tmp_path / "draft.md"
+    md_file.write_text(
+        """# References
+
+- "Completely Fabricated Quantum Paper About Mars" (DOI: 10.1038/s41586-021-03819-2)
+- Vaswani et al. (2017). Totally Wrong Title For Attention Paper. NeurIPS. https://doi.org/10.48550/arXiv.1706.03762
+- [Attention Is All You Need](https://arxiv.org/abs/1706.03762)
+- See https://doi.org/10.1038/s41586-020-2649-2
+""",
+        encoding="utf-8",
+    )
+
+    def crossref_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if "10.1038/s41586-021-03819-2" in path:
+            return httpx.Response(200, json={"message": {"title": ["Highly accurate protein structure prediction with AlphaFold"]}})
+        if "10.1038/s41586-020-2649-2" in path:
+            return httpx.Response(200, json={"message": {"title": ["Array programming with NumPy"]}})
+        return httpx.Response(404, json={"status": "failed"})
+
+    # Simulate OpenAlex 429 rate-limit on 10.48550/arXiv.1706.03762 so arXiv fallback MUST kick in!
+    oa = OpenAlexClient(retry_delay=0.0, transport=httpx.MockTransport(lambda req: httpx.Response(429, json={})))
+
+    def arxiv_handler(request: httpx.Request) -> httpx.Response:
+        if "1706.03762" in str(request.url):
+            xml = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/1706.03762v7</id>
+    <title>Attention Is All You Need</title>
+    <summary>The dominant sequence transduction models...</summary>
+    <published>2017-06-12T17:57:34Z</published>
+    <author><name>Ashish Vaswani</name></author>
+  </entry>
+</feed>"""
+            return httpx.Response(200, text=xml)
+        return httpx.Response(200, text="<feed xmlns='http://www.w3.org/2005/Atom'/>")
+
+    ax = ArxivClient(retry_delay=0.0, transport=httpx.MockTransport(arxiv_handler))
+    verifier = PaperVerifier(openalex=oa, arxiv=ax, crossref_transport=httpx.MockTransport(crossref_handler))
+    report = verify_external_file(md_file, verifier=verifier, verify_online=True)
+    verifier.close()
+    oa.close()
+    ax.close()
+
+    by_ref = {it["ref"]: it for it in report["items"]}
+    assert report["ok"] is False
+    assert report["mismatch"] == 2
+    assert report["verified"] == 2
+    assert by_ref["doi:10.1038/s41586-021-03819-2"]["status"] == "mismatch"
+    assert by_ref["doi:10.48550/arxiv.1706.03762"]["status"] == "mismatch"
+    assert by_ref["arXiv:1706.03762"]["status"] == "verified_arxiv"
+    assert by_ref["doi:10.1038/s41586-020-2649-2"]["status"] == "verified_doi"

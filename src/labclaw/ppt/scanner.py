@@ -90,7 +90,54 @@ _LOG_ERROR_RE = re.compile(
     r"(Traceback \(most recent call last\):|CUDA out of memory|OutOfMemoryError|"
     r"ModuleNotFoundError:|ImportError:|SyntaxError:|IndentationError:|"
     r"RuntimeError:|ValueError:|KeyError:|ZeroDivisionError:|AssertionError:|"
-    r"TypeError:|IndexError:|SIGKILL|OOM killer)",
+    r"TypeError:|IndexError:|SIGKILL|SIGSEGV|OOM killer|"
+    r"\b(?:out of memory|oom|cuda error|nccl error|segmentation fault|bus error|"
+    r"loss\s*[:=]\s*(?:nan|inf)|grad(?:_norm|ient)?\s*[:=]\s*(?:nan|inf)|"
+    r"diverged|loss exploded|exit(?:ed)?(?:\s+with)?\s+code\s+[1-9]\d*|"
+    r"timed?\s*out|failed to (?:converge|allocate|load|connect|run|train))\b|"
+    r"显存不足|显存爆炸|显存溢出|梯度爆炸|不收敛|跑崩|训练崩溃|运行失败|报错[：:])",
+    re.IGNORECASE,
+)
+
+_NOTE_FILE_HINTS = (
+    "note",
+    "log",
+    "fail",
+    "err",
+    "debug",
+    "issue",
+    "exp",
+    "run",
+    "retro",
+    "diary",
+    "journal",
+    "record",
+    "report",
+    "实验",
+    "记录",
+    "复盘",
+    "日志",
+    "失败",
+    "踩坑",
+)
+_EXCLUDED_NOTE_NAMES = {
+    "readme.md",
+    "changelog.md",
+    "license",
+    "license.md",
+    "license.txt",
+    "notice",
+    "skill.md",
+    "digest.md",
+    "contributing.md",
+    "code_of_conduct.md",
+}
+_FREE_TEXT_FAILURE_RE = re.compile(
+    r"(?:实验失败|跑崩了?|训练崩溃|显存(?:不足|爆炸|溢出)|内存溢出|梯度爆炸|不收敛|"
+    r"踩坑[：:]?|失败原因[：:]?|报错[：:]|运行失败|"
+    r"\b(?:oom|cuda out of memory|out of memory|nan\s+loss|loss\s*[:=]\s*nan|"
+    r"diverged|crashed|crash(?:ed)?|failed(?:\s+to|\s+with|\s*:)|"
+    r"timed?\s*out|segmentation fault|root cause\s*:)\b)",
     re.IGNORECASE,
 )
 
@@ -585,10 +632,11 @@ def scan_project_directory(
             )
         )
 
-    # 4) Mine failure / crash logs (OOM, NaN, Python tracebacks, Slurm errors)
+    # 4) Mine failure / crash logs & free-text lab failure notes (OOM, NaN, tracebacks, Slurm, notes)
     seen_fail_sigs: set[tuple[str, str]] = {
         (f.category, f.root_cause[:100]) for f in scanned_failures
     }
+    free_text_added = 0
     for fpath in all_files:
         try:
             mtime = fpath.stat().st_mtime
@@ -598,12 +646,22 @@ def scan_project_directory(
         if mtime < cutoff_ts or fsize == 0:
             continue
         fname_l = fpath.name.lower()
+        rel = str(fpath.relative_to(root))
+        rel_l = rel.lower()
         is_log = (
             fname_l == "stderr.log"
             or fpath.suffix.lower() in {".err", ".log"}
             or (fname_l.startswith("slurm-") and fpath.suffix.lower() == ".out")
+            or (fpath.suffix.lower() == ".txt" and any(k in fname_l for k in ("log", "err", "fail", "crash")))
         )
-        if not is_log:
+        is_note = (
+            not is_log
+            and fpath.suffix.lower() in {".md", ".txt"}
+            and fname_l not in _EXCLUDED_NOTE_NAMES
+            and fsize <= 512_000
+            and any(h in rel_l for h in _NOTE_FILE_HINTS)
+        )
+        if not (is_log or is_note):
             continue
         try:
             with fpath.open("rb") as fh:
@@ -612,47 +670,100 @@ def scan_project_directory(
                 tail_text = fh.read().decode("utf-8", errors="replace")
         except OSError:
             continue
-        if not _LOG_ERROR_RE.search(tail_text):
-            continue
 
-        rel = str(fpath.relative_to(root))
-        sibling_script = fpath.parent / "script.py"
-        diag = extract_error_diagnostic(
-            stderr=tail_text,
-            script_path=sibling_script if sibling_script.is_file() else None,
-        )
-        category, cause = classify_failure(
-            exit_code=1,
-            stderr=tail_text,
-            diagnostic=diag,
-        )
-        sig = (category, cause[:100])
-        if sig in seen_fail_sigs:
-            continue
-        seen_fail_sigs.add(sig)
+        if is_log:
+            if not _LOG_ERROR_RE.search(tail_text):
+                continue
 
-        lesson = (
-            f"Install missing package '{diag.suggested_package}' or switch to stdlib fallback."
-            if diag.suggested_package
-            else (
-                "Reduce batch size / sequence length or enable gradient checkpointing."
-                if category == "oom"
-                else f"Inspect {rel} around the traceback to patch root cause."
+            sibling_script = fpath.parent / "script.py"
+            diag = extract_error_diagnostic(
+                stderr=tail_text,
+                script_path=sibling_script if sibling_script.is_file() else None,
             )
-        )
-        linked_exp = exp_dir_to_id.get(fpath.parent)
-        scanned_failures.append(
-            FailureEvidence(
-                failure_id=_short_id("fail", f"{rel}:{cause}"),
-                exp_id=linked_exp,
-                category=category,
-                summary=f"{diag.headline or cause} ({rel})"[:120],
-                root_cause=cause,
-                lesson_learned=lesson,
-                source_file=rel,
-                created_at=_iso_from_mtime(fpath),
+            # Pick a crisp matching line if there is no structured Python exception headline
+            matched_line = ""
+            if not diag.headline:
+                for raw_ln in reversed(tail_text.splitlines()):
+                    s_ln = raw_ln.strip()
+                    if s_ln and _LOG_ERROR_RE.search(s_ln):
+                        matched_line = s_ln[:140]
+                        break
+            category, cause = classify_failure(
+                exit_code=1,
+                stderr=tail_text,
+                diagnostic=diag,
             )
-        )
+            if matched_line and "no stderr/stdout captured" in cause:
+                cause = matched_line
+            sig = (category, cause[:100])
+            if sig in seen_fail_sigs:
+                continue
+            seen_fail_sigs.add(sig)
+
+            lesson = (
+                f"Install missing package '{diag.suggested_package}' or switch to stdlib fallback."
+                if diag.suggested_package
+                else (
+                    "Reduce batch size / sequence length or enable gradient checkpointing."
+                    if category == "oom"
+                    else (
+                        "Check learning rate, gradient clipping, or numerical precision."
+                        if category == "diverged"
+                        else f"Inspect {rel} around the failure log to patch root cause."
+                    )
+                )
+            )
+            linked_exp = exp_dir_to_id.get(fpath.parent)
+            scanned_failures.append(
+                FailureEvidence(
+                    failure_id=_short_id("fail", f"{rel}:{cause}"),
+                    exp_id=linked_exp,
+                    category=category,
+                    summary=f"{diag.headline or matched_line or cause} ({rel})"[:120],
+                    root_cause=cause,
+                    lesson_learned=lesson,
+                    source_file=rel,
+                    created_at=_iso_from_mtime(fpath),
+                )
+            )
+        elif is_note and free_text_added < 6:
+            for raw_ln in tail_text.splitlines():
+                if free_text_added >= 6:
+                    break
+                s_ln = re.sub(r"^\s*(?:[-*+•]|\d+[.)]|#+\s*)\s*", "", raw_ln).strip()
+                if len(s_ln) < 8 or s_ln.startswith("|") or s_ln.startswith("http"):
+                    continue
+                if not _FREE_TEXT_FAILURE_RE.search(s_ln):
+                    continue
+                category, _ = classify_failure(exit_code=1, stderr=s_ln)
+                clean_cause = s_ln[:180]
+                sig = (category, clean_cause[:100])
+                if sig in seen_fail_sigs:
+                    continue
+                seen_fail_sigs.add(sig)
+                free_text_added += 1
+                lesson = (
+                    "Reduce batch size / sequence length or enable gradient checkpointing."
+                    if category == "oom"
+                    else (
+                        "Check learning rate, gradient clipping, or numerical precision."
+                        if category == "diverged"
+                        else f"Review lab note {rel} and add a regression check."
+                    )
+                )
+                linked_exp = exp_dir_to_id.get(fpath.parent)
+                scanned_failures.append(
+                    FailureEvidence(
+                        failure_id=_short_id("fail", f"note:{rel}:{clean_cause}"),
+                        exp_id=linked_exp,
+                        category=category,
+                        summary=f"{clean_cause[:88]} ({rel})"[:120],
+                        root_cause=clean_cause,
+                        lesson_learned=lesson,
+                        source_file=rel,
+                        created_at=_iso_from_mtime(fpath),
+                    )
+                )
 
     # 5) Scan local .bib and papers/*.pdf files
     local_papers, retracted_papers, cit_failures = _scan_local_literature(

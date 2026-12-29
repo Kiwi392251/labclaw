@@ -84,8 +84,17 @@ def normalize_arxiv_id(raw: str | None, *, strip_version: bool = False) -> str |
 
 
 def normalize_title_tokens(title: str) -> set[str]:
-    tokens = [t for t in _NON_ALNUM_RE.split(title.lower()) if len(t) > 1]
-    return set(tokens)
+    lowered = title.lower()
+    tokens = {t for t in _NON_ALNUM_RE.split(lowered) if len(t) > 1}
+    # Include CJK characters/bigrams so Chinese titles compare accurately too
+    cjk_chars = [ch for ch in lowered if "\u4e00" <= ch <= "\u9fff"]
+    if cjk_chars:
+        if len(cjk_chars) == 1:
+            tokens.add(cjk_chars[0])
+        else:
+            for i in range(len(cjk_chars) - 1):
+                tokens.add(cjk_chars[i] + cjk_chars[i + 1])
+    return tokens
 
 
 def title_similarity(title_a: str, title_b: str) -> float:

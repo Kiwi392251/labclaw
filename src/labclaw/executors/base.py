@@ -232,9 +232,20 @@ def classify_failure(
     lower = combined.lower()
     loc = f" at script.py:{diag.failing_line}" if diag.failing_line is not None else ""
 
-    if timed_out or exit_code == 124:
+    if timed_out or exit_code == 124 or any(kw in lower for kw in ("timed out", "timeout", "超时")):
         return "timeout", "Experiment exceeded configured timeout limit."
-    if exit_code == 137 or "out of memory" in lower or "cuda out of memory" in lower or "oom" in lower:
+    if exit_code == 137 or any(
+        kw in lower
+        for kw in (
+            "out of memory",
+            "cuda out of memory",
+            "oom",
+            "显存不足",
+            "显存爆炸",
+            "显存溢出",
+            "内存溢出",
+        )
+    ):
         detail = f": {diag.headline}{loc}" if diag.headline else ""
         return "oom", f"Memory/VRAM exhaustion (OOM / SIGKILL){detail}."
     if "modulenotfounderror" in lower or "importerror" in lower or "command not found" in lower:
@@ -250,7 +261,10 @@ def classify_failure(
             )
         detail = f": {diag.headline}{loc}" if diag.headline else ""
         return "env_error", f"Missing Python dependency or command in execution environment{detail}."
-    if metrics and has_nan_or_inf(metrics):
+    if (metrics and has_nan_or_inf(metrics)) or any(
+        kw in lower
+        for kw in ("loss=nan", "loss: nan", "loss is nan", "diverged", "loss exploded", "梯度爆炸", "不收敛")
+    ):
         return "diverged", "Experiment metrics contain NaN or Inf (training/numerical divergence)."
     if diag.headline:
         return "code_error", f"{diag.headline} ({f'script.py:{diag.failing_line}, ' if diag.failing_line else ''}exit_code={exit_code})"

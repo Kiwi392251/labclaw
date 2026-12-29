@@ -5,6 +5,7 @@ from __future__ import annotations
 import httpx
 
 from labclaw.errors import NetworkInterruptedError
+from labclaw.http import create_http_client
 from labclaw.literature.arxiv import ArxivClient
 from labclaw.literature.models import (
     PaperCandidate,
@@ -34,7 +35,7 @@ class PaperVerifier:
         self.openalex = openalex
         self.arxiv = arxiv
         ua = f"labclaw/0.1 (mailto:{mailto})" if mailto else "labclaw/0.1"
-        self._crossref = httpx.Client(
+        self._crossref = create_http_client(
             timeout=httpx.Timeout(connect=4.0, read=timeout, write=4.0, pool=4.0),
             headers={"User-Agent": ua},
             transport=crossref_transport,
@@ -80,6 +81,8 @@ class PaperVerifier:
         """Verify DOI first (Crossref -> OpenAlex fallback), then arXiv ID, enforcing title match & retraction guard."""
         doi = normalize_doi(candidate.doi)
         arxiv_id = normalize_arxiv_id(candidate.arxiv_id)
+        if not arxiv_id and doi and doi.startswith("10.48550/arxiv."):
+            arxiv_id = normalize_arxiv_id(doi.split("arxiv.", 1)[1])
 
         # 0) Immediate retraction intercept if upstream metadata already flagged retraction
         if candidate.is_retracted:
@@ -192,8 +195,8 @@ class PaperVerifier:
                     ),
                 )
 
-            # DOI did not resolve anywhere: if no arXiv ID, mark unverified
-            if not candidate.arxiv_id:
+            # DOI did not resolve anywhere: if no arXiv ID (including DataCite arXiv DOI), mark unverified
+            if not arxiv_id:
                 return VerificationResult(
                     status="unverified",
                     source="crossref+openalex",

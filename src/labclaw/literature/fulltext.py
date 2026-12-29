@@ -11,6 +11,7 @@ import httpx
 from lxml import html as lxml_html
 from pypdf import PdfReader
 
+from labclaw.http import create_http_client
 from labclaw.literature.models import normalize_arxiv_id
 
 
@@ -151,7 +152,7 @@ class FullTextReader:
         self.pdfs_dir = pdfs_dir.resolve()
         self.pdfs_dir.mkdir(parents=True, exist_ok=True)
         self.max_chars = max_chars
-        self._client = httpx.Client(
+        self._client = create_http_client(
             timeout=httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
             headers={"User-Agent": "labclaw/0.1 (academic-research-cli)"},
             transport=transport,

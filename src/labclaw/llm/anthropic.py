@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from labclaw.config import LLMModelConfig
+from labclaw.http import create_http_client
 from labclaw.llm.base import post_json_with_retry
 from labclaw.llm.types import LLMResponse, Message, TokenUsage, ToolCall, ToolDef
 
@@ -33,7 +34,7 @@ class AnthropicAdapter:
         self._base_url = config.resolved_base_url()
         self._max_tokens = max_tokens
         self._retry_base_delay = retry_base_delay
-        self._client = httpx.Client(timeout=config.timeout_seconds, transport=transport)
+        self._client = create_http_client(timeout=config.timeout_seconds, transport=transport)
 
     def _serialize_messages(
         self, messages: list[Message]

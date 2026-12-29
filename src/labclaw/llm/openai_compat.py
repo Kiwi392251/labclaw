@@ -10,6 +10,7 @@ import httpx
 
 from labclaw.config import LLMModelConfig
 from labclaw.errors import LLMProviderError, NetworkInterruptedError
+from labclaw.http import create_http_client
 from labclaw.llm.base import RETRYABLE_STATUS_CODES, post_json_with_retry
 from labclaw.llm.types import LLMResponse, Message, TokenUsage, ToolCall, ToolDef
 
@@ -32,7 +33,7 @@ class OpenAICompatAdapter:
         self._api_key = api_key if api_key is not None else config.resolve_api_key()
         self._base_url = config.resolved_base_url()
         self._retry_base_delay = retry_base_delay
-        self._client = httpx.Client(timeout=config.timeout_seconds, transport=transport)
+        self._client = create_http_client(timeout=config.timeout_seconds, transport=transport)
 
     def _serialize_messages(self, messages: list[Message]) -> list[dict[str, Any]]:
         serialized: list[dict[str, Any]] = []

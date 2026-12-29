@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from labclaw.errors import NetworkInterruptedError
+from labclaw.http import create_http_client
 from labclaw.literature.models import PaperCandidate, normalize_arxiv_id, normalize_doi
 
 ARXIV_API_URL = "https://export.arxiv.org/api/query"
@@ -76,7 +77,7 @@ class ArxivClient:
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._retry_delay = retry_delay
-        self._client = httpx.Client(
+        self._client = create_http_client(
             timeout=httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
             headers={"User-Agent": "labclaw/0.1 (research-cli)"},
             transport=transport,

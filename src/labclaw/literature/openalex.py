@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from labclaw.errors import NetworkInterruptedError
+from labclaw.http import create_http_client
 from labclaw.literature.models import PaperCandidate, normalize_arxiv_id, normalize_doi
 
 OPENALEX_WORKS_URL = "https://api.openalex.org/works"
@@ -96,7 +97,7 @@ class OpenAlexClient:
         self.api_key = api_key if api_key is not None else os.environ.get(api_key_env)
         self._retry_delay = retry_delay
         ua = f"labclaw/0.1 (mailto:{mailto})" if mailto else "labclaw/0.1 (https://github.com/labclaw)"
-        self._client = httpx.Client(
+        self._client = create_http_client(
             timeout=httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
             headers={"User-Agent": ua},
             transport=transport,

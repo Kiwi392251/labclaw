@@ -159,3 +159,36 @@ def test_cli_weekly_generates_editable_pptx_with_git_diff_and_provenance_notes(t
     assert "RETRACTED" in joined_text
     assert "[Provenance]" in joined_notes
     assert "recall_curve.png" in joined_notes
+
+
+def test_scanner_mines_free_text_training_logs_and_lab_notes_without_readme_noise(tmp_path: Path) -> None:
+    repo_dir = tmp_path / "free_text_failures"
+    repo_dir.mkdir()
+
+    # 1) Plain training log without Python traceback (loss=nan + diverged)
+    (repo_dir / "train.log").write_text(
+        "step 100: loss=1.42\nstep 200: loss=nan, training diverged at lr=1e-2\n",
+        encoding="utf-8",
+    )
+    # 2) Free-text Chinese/English experiment notes
+    (repo_dir / "exp_notes.md").write_text(
+        "# 本周实验记录\n"
+        "- 昨晚跑 batch=64 时显存爆炸，需要开启 gradient checkpointing\n"
+        "- 实验失败：未加 warmup 导致梯度爆炸不收敛\n"
+        "- 今天顺利完成了基线评测\n",
+        encoding="utf-8",
+    )
+    # 3) README mentioning OOM should NOT be falsely mined as a failure!
+    (repo_dir / "README.md").write_text(
+        "# Project\nThis project handles CUDA out of memory gracefully.\n",
+        encoding="utf-8",
+    )
+
+    bundle = scan_project_directory(repo_dir, days=7, verify_online=False)
+    cats = {f.category for f in bundle.failures}
+    sources = {f.source_file for f in bundle.failures}
+    assert "diverged" in cats
+    assert "oom" in cats
+    assert "train.log" in sources
+    assert "exp_notes.md" in sources
+    assert "README.md" not in sources

@@ -312,6 +312,123 @@ def parse_bibtex_entries(text: str) -> list[dict[str, Any]]:
     return entries
 
 
+_NON_TITLE_LABELS = {
+    "doi",
+    "arxiv",
+    "link",
+    "url",
+    "paper",
+    "pdf",
+    "html",
+    "source",
+    "here",
+    "ref",
+    "reference",
+    "references",
+    "citation",
+    "preprint",
+    "full text",
+}
+_PROSE_LEAD_RE = re.compile(
+    r"^(?:see|check|refer\s+to|available\s+at|read|source|link|url|doi|arxiv|ref|note|"
+    r"参考|参见|见|链接|来源|原文)\b[:：\s-]*",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_claimed_title(raw: str) -> bool:
+    s = re.sub(r"\s+", " ", raw).strip(" \t\r\n.,;:()[]{}<>\"'“”‘’—–-")
+    if not s:
+        return False
+    low = s.lower()
+    if low in _NON_TITLE_LABELS or low.startswith(("http://", "https://", "10.", "arxiv:")):
+        return False
+    if _PROSE_LEAD_RE.match(s):
+        return False
+    cjk_n = sum(1 for ch in s if "\u4e00" <= ch <= "\u9fff")
+    latin_words = re.findall(r"[A-Za-z][A-Za-z0-9\-']*", s)
+    if cjk_n >= 4:
+        return True
+    return len(latin_words) >= 2 and len(s) >= 8
+
+
+def _clean_title_candidate(raw: str) -> str:
+    cleaned = re.sub(r"\[@[A-Za-z0-9_.-]+\]", "", raw)
+    cleaned = re.sub(r"\\(?:emph|textit|textbf|title)\{([^}]*)\}", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" \t\r\n.,;:()[]{}<>\"'“”‘’*`—–-")
+    return cleaned
+
+
+def _extract_claimed_title_from_line(line: str, raw_ident: str) -> str:
+    """Extract a claimed paper title adjacent to a DOI/arXiv ID on a Markdown/LaTeX/text line."""
+    # 1) Markdown link text: [Claimed Paper Title](https://doi.org/...)
+    for lm in re.finditer(r"\[([^\]]{4,220})\]\(([^)]+)\)", line):
+        link_text, link_target = lm.group(1), lm.group(2)
+        if raw_ident.lower() in link_target.lower():
+            cand = _clean_title_candidate(link_text)
+            if _looks_like_claimed_title(cand):
+                return cand
+
+    # 2) LaTeX \emph{Title} or \textit{Title}
+    for tm in re.finditer(r"\\(?:emph|textit|title)\{([^{}]{6,220})\}", line):
+        cand = _clean_title_candidate(tm.group(1))
+        if _looks_like_claimed_title(cand):
+            return cand
+
+    # 3) Explicitly quoted titles: "Title", “Title”, 《Title》
+    for qm in re.finditer(r'(?:"([^"]{6,220})"|“([^”]{6,220})”|《([^》]{4,220})》)', line):
+        raw_q = next(g for g in qm.groups() if g)
+        cand = _clean_title_candidate(raw_q)
+        if _looks_like_claimed_title(cand):
+            return cand
+
+    # 4) Markdown bold / italic span before or near the identifier: **Title** or *Title*
+    for bm in re.finditer(r"(?:\*\*([^*]{6,220})\*\*|\*([^*]{8,220})\*)", line):
+        raw_b = bm.group(1) or bm.group(2) or ""
+        cand = _clean_title_candidate(raw_b)
+        if _looks_like_claimed_title(cand):
+            return cand
+
+    # 5) Structured citation line prefix before the DOI/arXiv token
+    idx = line.lower().find(raw_ident.lower())
+    prefix = line[:idx] if idx != -1 else line
+    prefix = re.sub(r"(?:https?://(?:dx\.)?doi\.org/|https?://arxiv\.org/(?:abs|pdf|html)/|doi\s*[:=]|arxiv\s*[:=])\s*$", "", prefix, flags=re.IGNORECASE)
+    prefix = re.sub(r"^\s*(?:[-*+•]|\d+[.)]|\[\d+\]|\\bibitem(?:\[[^\]]*\])?\{[^}]*\})\s*", "", prefix)
+    prefix = re.sub(r"\[@[A-Za-z0-9_.-]+\]\s*", "", prefix).strip(" \t—–-|:,;(")
+    if not prefix or _PROSE_LEAD_RE.match(prefix):
+        return ""
+
+    # 5a) GB/T 7714 style: Author. Title[J]. Journal
+    gbt_m = re.search(r"(?:^|[.。])\s*([^.。]{6,200}?)\s*\[(?:J|C|M|D|R|EB/OL|Z)\]", prefix, flags=re.IGNORECASE)
+    if gbt_m:
+        cand = _clean_title_candidate(gbt_m.group(1))
+        if _looks_like_claimed_title(cand):
+            return cand
+
+    # 5b) APA / Harvard style: Author (2024). Title. Venue.
+    apa_m = re.search(r"\((?:19|20)\d{2}[a-z]?\)\s*[.。,:]\s*([^.。]{6,220})", prefix)
+    if apa_m:
+        cand = _clean_title_candidate(apa_m.group(1))
+        if _looks_like_claimed_title(cand):
+            return cand
+
+    # 5c) Direct "Title (DOI: ...)" or "Title — arXiv:..."
+    # If there are multiple period-separated segments, take the longest substantive middle/last segment
+    segments = [seg.strip() for seg in re.split(r"[.。](?:\s+|$)", prefix) if seg.strip()]
+    if len(segments) >= 2:
+        # Skip leading author-like segment if a subsequent segment looks like a title
+        for seg in segments[1:]:
+            cand = _clean_title_candidate(seg)
+            if _looks_like_claimed_title(cand) and len(cand.split()) >= 3:
+                return cand
+    cand = _clean_title_candidate(prefix)
+    # Require >= 3 words (or >= 5 CJK chars) for unquoted direct prefix to avoid false positives on prose
+    cjk_n = sum(1 for ch in cand if "\u4e00" <= ch <= "\u9fff")
+    if _looks_like_claimed_title(cand) and (cjk_n >= 5 or len(re.findall(r"[A-Za-z][A-Za-z0-9\-']*", cand)) >= 3):
+        return cand
+    return ""
+
+
 def verify_external_file(
     path: Path,
     *,
@@ -323,8 +440,16 @@ def verify_external_file(
     suffix = path.suffix.lower()
 
     candidates: list[tuple[str, PaperCandidate]] = []
-    if suffix == ".bib":
+    seen_ids: set[str] = set()
+
+    if suffix == ".bib" or _BIB_ENTRY_HEAD_RE.search(text):
         for entry in parse_bibtex_entries(text):
+            e_doi = entry.get("doi")
+            e_ax = entry.get("arxiv_id")
+            if e_doi:
+                seen_ids.add(f"doi:{e_doi}")
+            if e_ax:
+                seen_ids.add(f"arxiv:{e_ax}")
             candidates.append(
                 (
                     str(entry["paper_id"]),
@@ -333,23 +458,28 @@ def verify_external_file(
                         authors=list(entry.get("authors") or []),
                         year=entry.get("year"),
                         venue=entry.get("venue"),
-                        doi=entry.get("doi"),
-                        arxiv_id=entry.get("arxiv_id"),
+                        doi=e_doi,
+                        arxiv_id=e_ax,
                     ),
                 )
             )
-    else:
-        seen_ids: set[str] = set()
-        for raw_doi in dict.fromkeys(_RAW_DOI_RE.findall(text)):
-            norm = normalize_doi(raw_doi)
-            if norm and f"doi:{norm}" not in seen_ids:
-                seen_ids.add(f"doi:{norm}")
-                candidates.append((f"doi:{norm}", PaperCandidate(title="", doi=norm)))
-        for raw_ax in dict.fromkeys(_RAW_ARXIV_RE.findall(text)):
-            norm_ax = normalize_arxiv_id(raw_ax)
-            if norm_ax and f"arxiv:{norm_ax}" not in seen_ids:
-                seen_ids.add(f"arxiv:{norm_ax}")
-                candidates.append((f"arXiv:{norm_ax}", PaperCandidate(title="", arxiv_id=norm_ax)))
+
+    if suffix != ".bib":
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            for raw_doi in dict.fromkeys(_RAW_DOI_RE.findall(line)):
+                norm = normalize_doi(raw_doi)
+                if norm and f"doi:{norm}" not in seen_ids:
+                    seen_ids.add(f"doi:{norm}")
+                    claimed_title = _extract_claimed_title_from_line(line, raw_doi)
+                    candidates.append((f"doi:{norm}", PaperCandidate(title=claimed_title, doi=norm)))
+            for raw_ax in dict.fromkeys(_RAW_ARXIV_RE.findall(line)):
+                norm_ax = normalize_arxiv_id(raw_ax)
+                if norm_ax and f"arxiv:{norm_ax}" not in seen_ids:
+                    seen_ids.add(f"arxiv:{norm_ax}")
+                    claimed_title = _extract_claimed_title_from_line(line, raw_ax)
+                    candidates.append((f"arXiv:{norm_ax}", PaperCandidate(title=claimed_title, arxiv_id=norm_ax)))
 
     items: list[dict[str, Any]] = []
     counts = {"verified": 0, "retracted": 0, "mismatch": 0, "unverified": 0}
@@ -361,6 +491,7 @@ def verify_external_file(
                 {
                     "ref": ref_label,
                     "title": cand.title,
+                    "claimed_title": cand.title or None,
                     "doi": cand.doi,
                     "arxiv_id": cand.arxiv_id,
                     "status": status,
@@ -383,6 +514,7 @@ def verify_external_file(
             {
                 "ref": ref_label,
                 "title": cand.title or ver.matched_title or "",
+                "claimed_title": cand.title or None,
                 "doi": ver.canonical_doi or cand.doi,
                 "arxiv_id": ver.canonical_arxiv_id or cand.arxiv_id,
                 "status": ver.status,
