@@ -14,6 +14,7 @@ SlideLayout = Literal[
     "metrics_table",
     "failure_retro",
     "next_steps",
+    "closing",
 ]
 
 
@@ -39,12 +40,13 @@ class SlideSpec(BaseModel):
     table_rows: list[list[str]] = Field(default_factory=list)
     artifact_id: str | None = None
     figure_caption: str = ""
+    takeaway: str = ""
     paper_ids: list[str] = Field(default_factory=list)
     failure_ids: list[str] = Field(default_factory=list)
     kpis: list[KPICard] = Field(default_factory=list)
     speaker_notes: str = ""
 
-    @field_validator("section", "subtitle", "figure_caption", "speaker_notes", mode="before")
+    @field_validator("section", "subtitle", "figure_caption", "takeaway", "speaker_notes", mode="before")
     @classmethod
     def _none_to_empty_str(cls, v: Any) -> str:
         return "" if v is None else str(v)

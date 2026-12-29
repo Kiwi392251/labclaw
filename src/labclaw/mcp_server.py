@@ -24,6 +24,7 @@ from labclaw.literature.models import CiteStyle, format_citation
 from labclaw.literature.openalex import OpenAlexClient
 from labclaw.literature.service import LiteratureService
 from labclaw.literature.verifier import PaperVerifier
+from labclaw.ppt.package import apply_slide_edit, render_deck_package, save_deck_package
 from labclaw.ppt.planner import plan_deck_spec
 from labclaw.ppt.renderer import render_deck_to_pptx
 from labclaw.ppt.scanner import scan_project_directory
@@ -65,12 +66,87 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["ieee", "apa7", "gbt7714"],
                     "description": "Academic citation footnote format (default 'ieee').",
                 },
+                "theme": {
+                    "type": "string",
+                    "enum": ["academic_blue", "academic_green", "academic_purple", "academic_crimson"],
+                    "description": "University academic color theme (default 'academic_blue').",
+                },
                 "output_path": {"type": "string", "description": "Optional output .pptx file path."},
                 "template_path": {"type": "string", "description": "Optional custom lab .pptx master template."},
+                "logo_path": {"type": "string", "description": "Optional university/lab PNG logo for cover & top nav."},
                 "author": {"type": "string"},
                 "lab_name": {"type": "string"},
                 "offline": {"type": "boolean", "description": "Skip online DOI verification (default false)."},
             },
+        },
+    },
+    {
+        "name": "labclaw_edit_slide",
+        "description": (
+            "Conversational surgical PPT editor: update, insert, delete, reorder, or retheme slides in an "
+            "existing `*.spec.json` deck package, re-run Citation/Retraction/Asset/Metric guards, and "
+            "re-render the 16:9 `.pptx` in <0.2s without breaking academic layout."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_path": {"type": "string", "description": "Path to the `*.spec.json` file returned by labclaw_weekly_ppt."},
+                "action": {
+                    "type": "string",
+                    "enum": ["update", "insert", "delete", "move", "retheme"],
+                    "description": "Surgical edit operation to apply.",
+                },
+                "slide_index": {
+                    "type": "integer",
+                    "description": "1-based slide index (required for update, delete, move; optional position for insert).",
+                },
+                "target_index": {
+                    "type": "integer",
+                    "description": "1-based destination index (required for action='move').",
+                },
+                "updates": {
+                    "type": "object",
+                    "description": (
+                        "Partial slide fields for 'update' or full slide dict for 'insert' "
+                        "(e.g. title, subtitle, bullets, takeaway, table_headers, table_rows, paper_ids, speaker_notes, layout)."
+                    ),
+                },
+                "deck_updates": {
+                    "type": "object",
+                    "description": "Optional deck-level metadata overrides (title, subtitle, author, lab_name, date_range, lang).",
+                },
+                "theme": {
+                    "type": "string",
+                    "enum": ["academic_blue", "academic_green", "academic_purple", "academic_crimson"],
+                },
+                "cite_style": {"type": "string", "enum": ["ieee", "apa7", "gbt7714"]},
+                "logo_path": {"type": "string"},
+                "template_path": {"type": "string"},
+                "output_path": {"type": "string"},
+            },
+            "required": ["spec_path", "action"],
+        },
+    },
+    {
+        "name": "labclaw_render_deck_spec",
+        "description": (
+            "Re-validate (Citation/Retraction/Asset/Metric guards) and re-render a directly edited `*.spec.json` "
+            "into a deterministic 16:9 `.pptx`."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "spec_path": {"type": "string", "description": "Path to `*.spec.json`."},
+                "output_path": {"type": "string"},
+                "theme": {
+                    "type": "string",
+                    "enum": ["academic_blue", "academic_green", "academic_purple", "academic_crimson"],
+                },
+                "cite_style": {"type": "string", "enum": ["ieee", "apa7", "gbt7714"]},
+                "logo_path": {"type": "string"},
+                "template_path": {"type": "string"},
+            },
+            "required": ["spec_path"],
         },
     },
     {
@@ -191,15 +267,82 @@ class LabClawMCPServer:
             out_path = self._resolve_dir(out_raw) if out_raw else (pdir / f"group_meeting_{days}d.pptx")
             tpl_raw = args.get("template_path")
             tpl_path = self._resolve_dir(tpl_raw) if tpl_raw else None
-            render_deck_to_pptx(deck, bundle, repo=None, output_path=out_path, template_path=tpl_path)
+            logo_raw = args.get("logo_path")
+            logo_path = self._resolve_dir(logo_raw) if logo_raw else None
+            theme_name = str(args.get("theme") or "academic_blue")
+            render_deck_to_pptx(
+                deck,
+                bundle,
+                repo=None,
+                output_path=out_path,
+                template_path=tpl_path,
+                theme=theme_name,
+                logo_path=logo_path,
+            )
+            spec_path = save_deck_package(
+                deck,
+                bundle,
+                pptx_path=out_path,
+                theme=theme_name,
+                template_path=tpl_path,
+                logo_path=logo_path,
+            )
             return {
                 "ok": True,
                 "pptx_path": str(out_path),
+                "spec_path": str(spec_path),
                 "slide_count": len(deck.slides),
+                "theme": theme_name,
                 "kpis": bundle.kpis,
                 "warnings": warnings,
-                "slides": [{"title": s.title, "layout": s.layout} for s in deck.slides],
+                "slides": [
+                    {"index": i, "title": s.title, "layout": s.layout, "section": s.section}
+                    for i, s in enumerate(deck.slides, start=1)
+                ],
             }
+
+        if name == "labclaw_edit_slide":
+            spec_p = self._resolve_dir(str(args.get("spec_path") or ""))
+            action_raw = str(args.get("action") or "").strip().lower()
+            if action_raw not in {"update", "insert", "delete", "move", "retheme"}:
+                raise ValueError(f"Invalid action '{action_raw}'. Must be update|insert|delete|move|retheme.")
+            raw_cs = args.get("cite_style")
+            cs_val: Literal["apa7", "gbt7714", "ieee"] | None = None
+            if raw_cs is not None:
+                cs_str = str(raw_cs).lower()
+                if cs_str in {"apa7", "gbt7714", "ieee"}:
+                    cs_val = cs_str  # type: ignore[assignment]
+            return apply_slide_edit(
+                spec_p,
+                action=action_raw,  # type: ignore[arg-type]
+                slide_index=int(args["slide_index"]) if args.get("slide_index") is not None else None,
+                target_index=int(args["target_index"]) if args.get("target_index") is not None else None,
+                updates=args.get("updates"),
+                deck_updates=args.get("deck_updates"),
+                theme=str(args["theme"]) if args.get("theme") else None,
+                logo_path=self._resolve_dir(args["logo_path"]) if args.get("logo_path") else None,
+                template_path=self._resolve_dir(args["template_path"]) if args.get("template_path") else None,
+                cite_style=cs_val,
+                output_path=self._resolve_dir(args["output_path"]) if args.get("output_path") else None,
+            )
+
+        if name == "labclaw_render_deck_spec":
+            spec_p = self._resolve_dir(str(args.get("spec_path") or ""))
+            raw_cs = args.get("cite_style")
+            cs_val2: Literal["apa7", "gbt7714", "ieee"] | None = None
+            if raw_cs is not None:
+                cs_str = str(raw_cs).lower()
+                if cs_str in {"apa7", "gbt7714", "ieee"}:
+                    cs_val2 = cs_str  # type: ignore[assignment]
+            return render_deck_package(
+                spec_p,
+                output_path=self._resolve_dir(args["output_path"]) if args.get("output_path") else None,
+                theme=str(args["theme"]) if args.get("theme") else None,
+                template_path=self._resolve_dir(args["template_path"]) if args.get("template_path") else None,
+                logo_path=self._resolve_dir(args["logo_path"]) if args.get("logo_path") else None,
+                cite_style=cs_val2,
+                save_updated_spec=True,
+            )
 
         if name == "labclaw_verify_file_citations":
             fpath = self._resolve_dir(str(args.get("file_path") or ""))

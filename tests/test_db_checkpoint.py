@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from labclaw import __version__
 from labclaw.cli import app
 from labclaw.config import WorkspacePaths, find_workspace_root, load_config
 from labclaw.db import Database, Repository
@@ -18,7 +19,7 @@ runner = CliRunner()
 def test_cli_version_flag() -> None:
     result = runner.invoke(app, ["--version"])
     assert result.exit_code == 0, result.output
-    assert "labclaw 0.3.0" in result.output
+    assert f"labclaw {__version__}" in result.output
 
 
 def test_cli_init_and_workspace_discovery(tmp_path: Path) -> None:

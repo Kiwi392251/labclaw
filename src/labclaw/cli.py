@@ -46,7 +46,9 @@ from labclaw.mcp_server import LabClawMCPServer
 from labclaw.ppt import (
     aggregate_weekly_evidence,
     plan_deck_spec,
+    render_deck_package,
     render_deck_to_pptx,
+    save_deck_package,
     scan_project_directory,
 )
 from labclaw.ui import (
@@ -706,8 +708,14 @@ def cmd_ppt(
     cite_style: str = typer.Option(
         "ieee", "--cite-style", help="Slide citation footnote format: ieee, apa7, or gbt7714."
     ),
+    theme: str | None = typer.Option(
+        None,
+        "--theme",
+        help="Academic color theme: academic_blue (default), academic_green, academic_purple, academic_crimson.",
+    ),
     output: Path | None = typer.Option(None, "--output", "-o", help="Output .pptx file path."),
     template: Path | None = typer.Option(None, "--template", "-t", help="Optional custom .pptx slide master."),
+    logo: Path | None = typer.Option(None, "--logo", help="Optional university/lab PNG logo for cover & top nav."),
     no_llm: bool = typer.Option(
         False, "--no-llm", help="Render deterministically from SQLite evidence with zero LLM spend."
     ),
@@ -747,7 +755,25 @@ def cmd_ppt(
         stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
         out_path = (output or (paths.reports_dir / f"group_meeting_{stamp}.pptx")).resolve()
         tpl_path = template or (Path(cfg.ppt.template_path) if cfg.ppt.template_path else None)
-        render_deck_to_pptx(deck, bundle, repo, out_path, template_path=tpl_path)
+        logo_path = logo or (Path(cfg.ppt.logo_path) if cfg.ppt.logo_path else None)
+        chosen_theme = theme or cfg.ppt.theme
+        render_deck_to_pptx(
+            deck,
+            bundle,
+            repo,
+            out_path,
+            template_path=tpl_path,
+            theme=chosen_theme,
+            logo_path=logo_path,
+        )
+        spec_path = save_deck_package(
+            deck,
+            bundle,
+            pptx_path=out_path,
+            theme=chosen_theme,
+            template_path=tpl_path,
+            logo_path=logo_path,
+        )
 
         try:
             rel_out = str(out_path.relative_to(paths.root))
@@ -761,6 +787,7 @@ def cmd_ppt(
         )
 
     print_banner("Academic Group-Meeting PPTX Generated", str(out_path))
+    print_success(f"Editable spec (re-render via `labclaw render`): {spec_path}")
     print_success(
         f"Slides: {len(deck.slides)} | Papers: {bundle.kpis['verified_papers']} | "
         f"Figures: {bundle.kpis['figures']} | Failures: {bundle.kpis['failures']}"
@@ -780,8 +807,16 @@ def cmd_weekly(
         "--cite-style",
         help="Slide citation footnote format: ieee, apa7, or gbt7714.",
     ),
+    theme: str = typer.Option(
+        "academic_blue",
+        "--theme",
+        help="Academic color theme: academic_blue, academic_green, academic_purple, or academic_crimson.",
+    ),
     template: Path | None = typer.Option(
         None, "--template", "-t", help="Optional custom lab/department .pptx master template."
+    ),
+    logo: Path | None = typer.Option(
+        None, "--logo", help="Optional university or lab PNG logo placed on cover & top navigation bar."
     ),
     output: Path | None = typer.Option(None, "--output", "-o", help="Output .pptx file path."),
     author: str = typer.Option("", "--author", help="Author name for cover slide."),
@@ -843,15 +878,85 @@ def cmd_weekly(
 
     stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
     out_path = (output or (target / f"group_meeting_{stamp}.pptx")).resolve()
-    render_deck_to_pptx(deck, bundle, repo=None, output_path=out_path, template_path=template)
+    render_deck_to_pptx(
+        deck, bundle, repo=None, output_path=out_path, template_path=template, theme=theme, logo_path=logo
+    )
+    spec_path = save_deck_package(
+        deck, bundle, pptx_path=out_path, theme=theme, template_path=template, logo_path=logo
+    )
 
     print_success(f"Generated 16:9 PPTX: {out_path}")
+    print_success(f"Editable spec (re-render via `labclaw render`): {spec_path}")
     print_success(
         f"Slides: {len(deck.slides)} | Git Commits: {len(bundle.code_changes)} | "
         f"Papers: {len(bundle.papers)} (retracted blocked: {len(bundle.retracted_papers)}) | "
         f"Experiments: {len(bundle.experiments)} | Figures: {len(bundle.figures)} | "
         f"Failures: {len(bundle.failures)}"
     )
+
+
+@app.command("render")
+def cmd_render(
+    spec_file: Path = typer.Argument(
+        ...,
+        help="Path to an editable `*.spec.json` file generated alongside a `.pptx` deck.",
+    ),
+    output: Path | None = typer.Option(None, "--output", "-o", help="Output .pptx path (defaults to original path)."),
+    theme: str | None = typer.Option(
+        None,
+        "--theme",
+        help="Override academic color theme: academic_blue, academic_green, academic_purple, academic_crimson.",
+    ),
+    cite_style: str | None = typer.Option(
+        None,
+        "--cite-style",
+        help="Override citation footnote format: ieee, apa7, or gbt7714.",
+    ),
+    template: Path | None = typer.Option(None, "--template", "-t", help="Override custom .pptx slide master."),
+    logo: Path | None = typer.Option(None, "--logo", help="Override university/lab PNG logo."),
+    save: bool = typer.Option(
+        True,
+        "--save/--no-save",
+        help="Persist validated edits and render options back to the .spec.json file.",
+    ),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Exit non-zero if Citation/Retraction/Asset/Metric guards report any warnings.",
+    ),
+) -> None:
+    """Re-validate and re-render an edited `*.spec.json` deck into a 16:9 `.pptx` in <0.2s."""
+    chosen_style: Literal["apa7", "gbt7714", "ieee"] | None = None
+    if cite_style is not None:
+        raw_s = cite_style.strip().lower()
+        if raw_s not in {"ieee", "apa7", "gbt7714"}:
+            print_error(f"Invalid --cite-style '{cite_style}'. Choose: ieee, apa7, gbt7714.")
+            raise typer.Exit(1)
+        chosen_style = raw_s  # type: ignore[assignment]
+
+    try:
+        res = render_deck_package(
+            spec_file,
+            output_path=output,
+            theme=theme,
+            template_path=template,
+            logo_path=logo,
+            cite_style=chosen_style,
+            save_updated_spec=save,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print_error(f"Failed to render deck spec: {exc}")
+        raise typer.Exit(1) from exc
+
+    for w in res["warnings"]:
+        print_warning(w)
+    print_banner("Re-Rendered Academic Group-Meeting PPTX", res["pptx_path"])
+    print_success(
+        f"Slides: {res['slide_count']} | Theme: {res['theme']} | Cite style: {res['cite_style']} | "
+        f"Spec: {res['spec_path']}"
+    )
+    if strict and res["warnings"]:
+        raise typer.Exit(1)
 
 
 @app.command("verify")
@@ -920,6 +1025,12 @@ def cmd_demo(
     ),
     lang: str = typer.Option("zh", "--lang", help="Demo slide language: zh or en."),
     cite_style: str = typer.Option("ieee", "--cite-style", help="Citation style: ieee, apa7, or gbt7714."),
+    theme: str = typer.Option(
+        "academic_blue",
+        "--theme",
+        help="Academic color theme: academic_blue, academic_green, academic_purple, or academic_crimson.",
+    ),
+    logo: Path | None = typer.Option(None, "--logo", help="Optional university/lab PNG logo."),
 ) -> None:
     """Zero-key, fully offline 3-second showcase: sample git repo + OOM crash + curve PNG -> 16:9 group meeting .pptx."""
     chosen_lang: Literal["zh", "en"] = "en" if lang.strip().lower().startswith("en") else "zh"
@@ -927,13 +1038,14 @@ def cmd_demo(
     if chosen_style_raw not in {"ieee", "apa7", "gbt7714"}:
         print_error(f"Invalid --cite-style '{cite_style}'. Choose: ieee, apa7, gbt7714.")
         raise typer.Exit(1)
-    chosen_style: Literal["ieee", "apa7", "gbt7714"] = chosen_style_raw  # type: ignore[assignment]
+    chosen_style: Literal["apa7", "gbt7714", "ieee"] = chosen_style_raw  # type: ignore[assignment]
 
-    res = run_offline_demo(directory, lang=chosen_lang, cite_style=chosen_style)
+    res = run_offline_demo(directory, lang=chosen_lang, cite_style=chosen_style, theme=theme, logo_path=logo)
     kpis = res["kpis"]
     print_banner("LabClaw Offline Demo Complete (Zero API Keys)", res["pptx_path"])
     print_success(f"Sample project repo: {res['demo_dir']}")
     print_success(f"Generated 16:9 PPTX: {res['pptx_path']} ({res['slide_count']} slides)")
+    print_success(f"Editable spec (re-render via `labclaw render`): {res['spec_path']}")
     print_success(
         f"Auto-mined evidence: {kpis.get('code_commits', 0)} Git commits | "
         f"{kpis.get('experiments_total', 0)} experiments | {kpis.get('figures', 0)} real PNG chart | "

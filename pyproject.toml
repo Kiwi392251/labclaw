@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "labclaw"
-version = "0.3.0"
+version = "0.3.1"
 description = "Evidence-first academic weekly group-meeting PPTX & experiment post-mortem engine + BYOK research agent CLI (with isolated Git worktree --repo mode), MCP Server, and Agent Skill."
 readme = "README.md"
 license = { text = "AGPL-3.0-or-later" }

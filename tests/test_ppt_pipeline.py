@@ -345,3 +345,121 @@ def test_large_literature_uses_concise_two_line_cards_with_full_provenance_notes
     render_deck_to_pptx(deck, bundle, repo, out_pptx)
     prs = Presentation(str(out_pptx))
     assert len(prs.slides) >= 6
+
+
+def test_academic_top_nav_themes_takeaway_and_closing_slide(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    """Verify new university top-nav chrome, Booktabs table sizing, takeaway banner, closing slide & themes."""
+    _seed_weekly_workspace(repo, workspace)
+    cfg = load_config(workspace.root)
+    bundle = aggregate_weekly_evidence(repo, workspace, cfg, days=7)
+    deck, warnings = plan_deck_spec(bundle, repo, use_llm=False, lang="zh")
+    assert warnings == []
+    assert deck.slides[-1].layout == "closing"
+
+    for theme_name in ("academic_blue", "academic_green", "academic_purple", "academic_crimson"):
+        out_pptx = workspace.reports_dir / f"themed_{theme_name}.pptx"
+        render_deck_to_pptx(deck, bundle, repo, out_pptx, theme=theme_name)
+        prs = Presentation(str(out_pptx))
+        assert len(prs.slides) == len(deck.slides)
+
+        # Verify Booktabs header row stays sleek (<= 0.65 in) across all table slides
+        for slide in prs.slides:
+            for shape in slide.shapes:
+                if shape.has_table:
+                    assert shape.table.rows[0].height <= Inches(0.65)
+
+        # Verify top nav tabs + closing slide text present
+        slide2_text = "\n".join(s.text_frame.text for s in prs.slides[1].shapes if s.has_text_frame)
+        assert "工作总览" in slide2_text
+        assert "文献综述" in slide2_text
+        closing_text = "\n".join(s.text_frame.text for s in prs.slides[-1].shapes if s.has_text_frame)
+        assert "敬请各位老师批评指正" in closing_text
+
+
+def test_editable_spec_package_guarded_slide_edits_and_logo_render(
+    repo: Repository, workspace: WorkspacePaths
+) -> None:
+    """Verify DeckPackage sidecar save, surgical slide edits, anti-hallucination guards on edit, and --logo."""
+    from labclaw.ppt.package import apply_slide_edit, render_deck_package, save_deck_package
+
+    _seed_weekly_workspace(repo, workspace)
+    cfg = load_config(workspace.root)
+    bundle = aggregate_weekly_evidence(repo, workspace, cfg, days=7)
+    deck, _ = plan_deck_spec(bundle, repo, use_llm=False, lang="zh")
+
+    pptx_path = workspace.reports_dir / "editable_meeting.pptx"
+    render_deck_to_pptx(deck, bundle, repo, pptx_path)
+    spec_path = save_deck_package(deck, bundle, pptx_path=pptx_path, theme="academic_blue")
+    assert spec_path.is_file()
+    orig_count = len(deck.slides)
+
+    # 1) Update slide 2 title & bullets; try injecting a hallucinated 99.9% metric -> Metric Guard warns!
+    res_update = apply_slide_edit(
+        spec_path,
+        action="update",
+        slide_index=2,
+        updates={
+            "title": "本周核心突破（修订版）",
+            "bullets": ["已核验实验达到 99.9% 准确率（测试护栏）"],
+            "paper_ids": ["vaswani2017_attention", "fake2026_hallucination"],
+        },
+        theme="academic_green",
+    )
+    assert res_update["ok"] is True
+    assert res_update["theme"] == "academic_green"
+    assert any("fake2026_hallucination" in w for w in res_update["warnings"])
+    assert any("99.9" in w for w in res_update["warnings"])
+
+    # 2) Insert a new slide right before closing, then move and delete it
+    res_insert = apply_slide_edit(
+        spec_path,
+        action="insert",
+        updates={
+            "layout": "next_steps",
+            "section": "补充讨论",
+            "title": "新增导师问答页",
+            "bullets": ["实验一是否需要扩展到 32K 上下文？", "下周补充多卡显存评测。"],
+        },
+    )
+    assert res_insert["slide_count"] == orig_count + 1
+    inserted_idx = next(s["index"] for s in res_insert["slides"] if s["title"] == "新增导师问答页")
+
+    res_move = apply_slide_edit(spec_path, action="move", slide_index=inserted_idx, target_index=3)
+    assert res_move["slides"][2]["title"] == "新增导师问答页"
+
+    res_del = apply_slide_edit(spec_path, action="delete", slide_index=3)
+    assert res_del["slide_count"] == orig_count
+
+    # 3) Re-render with an optional user PNG logo and verify pictures + 16:9 bounds
+    logo_path = workspace.root / "lab_logo.png"
+    Image.new("RGBA", (200, 200), (12, 73, 148, 255)).save(logo_path)
+    res_logo = render_deck_package(
+        spec_path,
+        theme="academic_purple",
+        logo_path=logo_path,
+        cite_style="gbt7714",
+        save_updated_spec=True,
+    )
+    assert res_logo["theme"] == "academic_purple"
+    assert res_logo["cite_style"] == "gbt7714"
+
+    prs = Presentation(str(pptx_path))
+    assert len(prs.slides) == orig_count
+    slide2_text = "\n".join(s.text_frame.text for s in prs.slides[1].shapes if s.has_text_frame)
+    assert "本周核心突破（修订版）" in slide2_text
+    # Cover + content slides (all except closing) carry the user logo, plus 1 experiment figure
+    pics = sum(
+        1 for sl in prs.slides for sh in sl.shapes if sh.shape_type == MSO_SHAPE_TYPE.PICTURE
+    )
+    assert pics >= orig_count  # 1 figure + (orig_count - 1) logo placements
+
+    max_w = Inches(13.333)
+    max_h = Inches(7.5)
+    for sl in prs.slides:
+        for sh in sl.shapes:
+            assert sh.left >= 0
+            assert sh.top >= 0
+            assert sh.left + sh.width <= max_w + Inches(0.05)
+            assert sh.top + sh.height <= max_h + Inches(0.05)

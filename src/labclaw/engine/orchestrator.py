@@ -21,7 +21,12 @@ from labclaw.executors.safety import SafetyDecision
 from labclaw.executors.ssh import SSHDetachedExecutor
 from labclaw.literature.service import LiteratureService
 from labclaw.llm import BudgetGuard, LLMClient, build_llm_client
-from labclaw.ppt import aggregate_weekly_evidence, plan_deck_spec, render_deck_to_pptx
+from labclaw.ppt import (
+    aggregate_weekly_evidence,
+    plan_deck_spec,
+    render_deck_to_pptx,
+    save_deck_package,
+)
 
 
 def build_state_machine(
@@ -77,7 +82,18 @@ def build_state_machine(
         stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M")
         out_path = paths.reports_dir / f"group_meeting_{stamp}.pptx"
         tpl = Path(config.ppt.template_path) if config.ppt.template_path else None
-        render_deck_to_pptx(deck, bundle, repo, out_path, template_path=tpl)
+        logo = Path(config.ppt.logo_path) if config.ppt.logo_path else None
+        render_deck_to_pptx(
+            deck, bundle, repo, out_path, template_path=tpl, theme=config.ppt.theme, logo_path=logo
+        )
+        spec_path = save_deck_package(
+            deck,
+            bundle,
+            pptx_path=out_path,
+            theme=config.ppt.theme,
+            template_path=tpl,
+            logo_path=logo,
+        )
         repo.add_artifact(
             run_id=run_id,
             kind="pptx",
@@ -85,7 +101,12 @@ def build_state_machine(
             caption=f"Weekly academic group meeting PPT ({days}d)",
             mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
         )
-        return {"pptx_path": str(out_path), "slide_count": len(deck.slides), "warnings": warnings}
+        return {
+            "pptx_path": str(out_path),
+            "spec_path": str(spec_path),
+            "slide_count": len(deck.slides),
+            "warnings": warnings,
+        }
 
     handlers = {
         "literature": build_literature_phase(

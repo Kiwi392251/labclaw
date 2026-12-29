@@ -20,6 +20,15 @@ _METRIC_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_REVERSE_METRIC_CLAIM_RE = re.compile(
+    r"(?P<value>-?\d+(?:\.\d+)?)(?P<unit>%|(?:x|ms|gb|mb|tok/s)\b)\s*(?:的)?\s*"
+    r"(?P<label>"
+    r"accuracy|acc|recall|precision|f1(?:[_\s-]?score)?|bleu|rouge|"
+    r"latency|throughput|speedup|memory|准确率|精度|召回率?|延迟|吞吐|加速比?"
+    r")",
+    re.IGNORECASE,
+)
+
 _CITE_OR_META_LINE_RE = re.compile(r"\[@[A-Za-z0-9_.-]+\]|\bDOI:|\barXiv:|https?://", re.IGNORECASE)
 _NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
@@ -109,7 +118,17 @@ def audit_experiment_metrics(
         if _CITE_OR_META_LINE_RE.search(line):
             continue
 
-        for match in _METRIC_CLAIM_RE.finditer(line):
+        matched_spans: list[tuple[int, int]] = []
+        matches = list(_METRIC_CLAIM_RE.finditer(line))
+        for m in matches:
+            matched_spans.append(m.span())
+        for rm in _REVERSE_METRIC_CLAIM_RE.finditer(line):
+            rs, re_ = rm.span()
+            if not any(not (re_ <= s or rs >= e) for s, e in matched_spans):
+                matches.append(rm)
+                matched_spans.append((rs, re_))
+
+        for match in matches:
             label = match.group("label").strip()
             val_str = match.group("value")
             unit = (match.group("unit") or "").lower()

@@ -11,6 +11,7 @@ from typing import Any, Literal
 
 from PIL import Image, ImageDraw
 
+from labclaw.ppt.package import save_deck_package
 from labclaw.ppt.planner import plan_deck_spec
 from labclaw.ppt.renderer import render_deck_to_pptx
 from labclaw.ppt.scanner import scan_project_directory
@@ -230,6 +231,8 @@ def run_offline_demo(
     *,
     lang: Literal["zh", "en"] = "zh",
     cite_style: Literal["apa7", "gbt7714", "ieee"] = "ieee",
+    theme: str = "academic_blue",
+    logo_path: Path | None = None,
 ) -> dict[str, Any]:
     """Create a sample research repo and generate a complete 16:9 weekly group-meeting PPTX offline."""
     demo_root = create_demo_project(target_dir)
@@ -240,14 +243,16 @@ def run_offline_demo(
         cite_style=cite_style,
         project_name="KV Cache 量化压缩周报 Demo" if lang == "zh" else "KV Cache Quantization Weekly Demo",
         author="Demo Researcher",
-        lab_name="LabClaw Systems Lab",
+        lab_name="Systems Research Group",
     )
     deck, warnings = plan_deck_spec(bundle, repo=None, lang=lang, use_llm=False)
     out_pptx = demo_root / "group_meeting_demo.pptx"
-    render_deck_to_pptx(deck, bundle, repo=None, output_path=out_pptx)
+    render_deck_to_pptx(deck, bundle, repo=None, output_path=out_pptx, theme=theme, logo_path=logo_path)
+    spec_path = save_deck_package(deck, bundle, pptx_path=out_pptx, theme=theme, logo_path=logo_path)
     return {
         "demo_dir": str(demo_root),
         "pptx_path": str(out_pptx),
+        "spec_path": str(spec_path),
         "slide_count": len(deck.slides),
         "kpis": bundle.kpis,
         "warnings": warnings,

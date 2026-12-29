@@ -310,15 +310,27 @@ def build_deterministic_deck_spec(
         ]
         if exp:
             fig_notes.append(f"Experiment: {exp.exp_id} ({exp.source_file or exp.execution_target}) | Metrics={exp.metrics}")
+        takeaway_text = ""
+        raw_summary = (exp.summary or "").strip() if exp else ""
+        is_generic_summary = raw_summary.lower().startswith(("loaded from ", "parsed from "))
+        if exp and raw_summary and not is_generic_summary:
+            takeaway_text = _trim_clean(raw_summary, 95)
+        elif exp and _scalar_metrics(exp.metrics):
+            pairs = ", ".join(f"{mk}={mv}" for mk, mv in _scalar_metrics(exp.metrics)[:4])
+            takeaway_text = _trim_clean(f"{exp.title}: {pairs}", 95)
+        else:
+            takeaway_text = _trim_clean(fig.caption, 95)
+
         slides.append(
             SlideSpec(
                 layout="experiment_figure",
                 section="03 · 实验结果与图表" if zh else "03 · EXPERIMENT RESULTS",
                 title=(exp.title if exp else fig.caption)[:68],
                 subtitle=f"Fig. {idx} · {fig.path}",
-                bullets=bullets[:6],
+                bullets=bullets[:5],
                 artifact_id=fig.artifact_id,
                 figure_caption=f"Fig. {idx}: {fig.caption}",
+                takeaway=takeaway_text,
                 speaker_notes="\n".join(fig_notes),
             )
         )
@@ -401,9 +413,15 @@ def build_deterministic_deck_spec(
     if bundle.failures:
         top_cats = ", ".join(sorted({f.category for f in bundle.failures}))
         next_bullets.append(
-            f"优先解决本周暴露的 {top_cats} 问题并重跑消融验证。"
+            f"优先排查并修复本周暴露的 {top_cats} 问题，补充消融回归验证。"
             if zh
-            else f"Resolve this week's {top_cats} issues and re-run ablations."
+            else f"Resolve this week's {top_cats} issues and re-run ablation checks."
+        )
+    if bundle.experiments:
+        next_bullets.append(
+            "固化当前最优配置并在更大规模测试集上复现稳定性与方差。"
+            if zh
+            else "Freeze current best configuration and verify variance on larger evaluation splits."
         )
     if bundle.papers:
         next_bullets.append(
@@ -416,13 +434,28 @@ def build_deterministic_deck_spec(
         if zh
         else "Discussion with advisor: prioritize architecture changes or data/hyperparameter scaling next?"
     )
+    next_bullets.append(
+        "下阶段目标对齐：确认下一周期核心评测基准与投稿/结题时间节点。"
+        if zh
+        else "Milestone alignment: confirm target benchmark suite and next-cycle deliverable."
+    )
     slides.append(
         SlideSpec(
             layout="next_steps",
             section="05 · 下周计划" if zh else "05 · NEXT STEPS",
             title="下周研究计划与组会讨论点" if zh else "Next-Week Plan & Open Questions",
-            bullets=next_bullets,
+            bullets=next_bullets[:6],
             speaker_notes="Key discussion items and next-week milestones for advisor & lab group review.",
+        )
+    )
+
+    # 8. Clean academic closing slide
+    slides.append(
+        SlideSpec(
+            layout="closing",
+            title="敬请各位老师批评指正" if zh else "Thank You for Listening",
+            subtitle="Thanks for your attention · Q & A" if zh else "Questions & Advisor Feedback Welcome",
+            speaker_notes="Closing slide for advisor Q&A and group discussion.",
         )
     )
 
@@ -509,10 +542,11 @@ def validate_deck_spec(
                 if known_pid in row_blob and known_pid not in safe_pids and known_pid not in retracted_ids:
                     safe_pids.append(known_pid)
 
-        # 4) Run Metric Grounding Gate on slide prose (skip pure literature/failure slides)
+        # 4) Run Metric Grounding Gate on slide prose (skip pure literature/failure/closing slides)
         if slide.layout in {"overview", "experiment_figure", "next_steps"} and safe_bullets:
+            check_text = "\n".join(safe_bullets + ([slide.takeaway] if slide.takeaway else []))
             m_audit = audit_experiment_metrics(
-                "\n".join(safe_bullets),
+                check_text,
                 exp_dicts,
                 allowed_reference_texts=ref_texts,
             )
@@ -568,7 +602,7 @@ def plan_deck_spec(
         "   - cover: {layout:'cover', title, subtitle, kpis:[{label,value},...], speaker_notes}\n"
         "   - overview: {layout:'overview', section, title, subtitle, kpis:[{label,value},...], bullets:[...], speaker_notes}\n"
         "   - literature_grid: {layout:'literature_grid', section, title, subtitle, bullets:[<=3 concise items], paper_ids:['id1',...], speaker_notes}\n"
-        "   - experiment_figure: {layout:'experiment_figure', section, title, subtitle, artifact_id:'art_...', figure_caption, bullets:[<=5 items], speaker_notes}\n"
+        "   - experiment_figure: {layout:'experiment_figure', section, title, subtitle, artifact_id:'art_...', figure_caption, takeaway:'1-sentence grounded conclusion', bullets:[<=5 items], speaker_notes}\n"
         "   - metrics_table: {layout:'metrics_table', section, title, table_headers:['Col1',...], table_rows:[['v1',...],...], speaker_notes} (MUST populate table_headers & table_rows!)\n"
         "   - failure_retro: {layout:'failure_retro', section, title, subtitle, table_headers:['Category','Failure','Root Cause','Lesson'], table_rows:[[...],...], failure_ids:[...], speaker_notes}\n"
         "   - next_steps: {layout:'next_steps', section, title, bullets:[<=5 items], speaker_notes}\n"

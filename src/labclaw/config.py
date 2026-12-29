@@ -90,9 +90,11 @@ class PPTConfig(BaseModel):
 
     default_days: int = Field(default=7, ge=1, le=365)
     default_lang: Literal["zh", "en"] = "zh"
+    theme: str = "academic_blue"
     author: str = ""
     lab_name: str = ""
     template_path: str | None = None
+    logo_path: str | None = None
 
 
 class ProjectConfig(BaseModel):
@@ -283,6 +285,7 @@ def render_default_config_toml(
         "[ppt]\n"
         "default_days = 7\n"
         'default_lang = "zh"\n'
+        'theme = "academic_blue"\n'
         f'author = "{safe_author}"\n'
         f'lab_name = "{safe_lab}"\n'
     )

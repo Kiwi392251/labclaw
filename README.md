@@ -55,7 +55,7 @@ Generic slide tools (Gamma, Kimi PPT, or prompting an agent to write slides from
 | **80% of the work is digging up files across 4 places** | **Evidence-First Directory Scanner (`labclaw weekly ./your-repo`)**: Point `labclaw` at *any* existing ML/science directory (no `init` required). It automatically mines the past 7 days of **`git log`/`diff`**, **`metrics.json`/CSV tables**, **real high-res PNG/JPG charts**, **OOM/NaN/traceback crash logs**, and **local `.bib`/PDFs**. |
 | **AI fabricates metrics, DOIs, or fake charts in front of your advisor** | **Dual Anti-Hallucination & Full Provenance**: Every citation passes **Crossref + OpenAlex + arXiv** live identity, title-similarity (`>= 0.75`), and **Retraction Guard** checks; every experimental number passes deterministic **Metric Grounding (`metric_guard`)**; every slide's **Speaker Notes** embeds exact file paths, Git commit hashes, DOI links, and verbatim snippets so you can answer advisor follow-ups on the spot. |
 | **Generic AI hides negative results & crashes** | **Honest Failure Post-Mortem Slides**: Automatically parses `stderr.log` / `slurm-*.err` tracebacks, `CUDA out of memory`, and `NaN` divergence into a dedicated burgundy **Failure Retrospective** slide with exact failing file/line numbers. |
-| **Web PPT tools break lab templates or export uneditable images** | **Native Editable `python-pptx`**: Real editable PowerPoint/WPS tables, native text frames with East Asian `<a:ea>` font slots, aspect-ratio-preserved figures, **GB/T 7714-2015 / APA 7th / IEEE** footnotes, and `--template your_lab_master.pptx`. |
+| **Web PPT tools break lab templates or export uneditable images** | **University-Grade Editable `python-pptx`**: Pure-white projector canvas with top section navigation bar, Booktabs academic tables, bottom key-takeaway banners, 4 built-in themes (`academic_blue`, `academic_green`, `academic_purple`, `academic_crimson`), East Asian `<a:ea>` font slots, **GB/T 7714-2015 / APA 7th / IEEE** footnotes, and `--template your_lab_master.pptx`. |
 | **Already using Claude Code / Cursor / Antigravity?** | **Zero-Dependency MCP Server (`labclaw mcp`) + `SKILL.md`**: Plug `labclaw` directly into your existing coding agent (no second API key!) as your deterministic verification & weekly PPTX backend — or run standalone BYOK with cheap models (~`$0.02`/run). |
 
 ---
@@ -68,8 +68,12 @@ Works on any Git/Python/ML project folder right now — no `labclaw init`, no AP
 # Scan the past 7 days of your current project and build a 16:9 weekly group-meeting deck
 labclaw weekly ./my-ml-project --days 7 --lang zh --cite-style gbt7714
 
-# Use your lab's official PowerPoint master template, English slides, APA 7th footnotes
+# Pick a built-in university color theme, optional school/lab PNG logo, or custom PowerPoint master
+labclaw weekly ./my-ml-project --days 7 --lang en --theme academic_purple --logo ./lab_logo.png --cite-style apa7
 labclaw weekly ./my-ml-project --days 7 --lang en --cite-style apa7 --template lab_master.pptx
+
+# Iteratively edit `<deck>.spec.json` (or via MCP `labclaw_edit_slide`) and re-render cleanly in <0.2s
+labclaw render ./my-ml-project/group_meeting.spec.json --theme academic_green
 
 # Fully offline mode (skip live Crossref/OpenAlex checks)
 labclaw weekly ./my-ml-project --offline
@@ -99,7 +103,9 @@ Already paying for Claude Code, Cursor, Codex, or Antigravity? Don't pay twice f
 ```
 
 Exposed deterministic MCP tools:
-- `labclaw_weekly_ppt` — Scan any project folder → natively editable 16:9 `.pptx` with provenance notes
+- `labclaw_weekly_ppt` — Scan any project folder → natively editable 16:9 `.pptx` + `<deck>.spec.json` sidecar with provenance notes
+- `labclaw_edit_slide` — Conversational surgical PPT editor (`update` / `insert` / `delete` / `move` / `retheme`) with Citation/Metric guards & instant `<0.2s` re-render
+- `labclaw_render_deck_spec` — Re-validate and re-render a directly edited `*.spec.json` into 16:9 `.pptx`
 - `labclaw_scan_project_evidence` — Read-only extraction of Git diffs, metrics, PNG charts, crash logs & local citations
 - `labclaw_verify_file_citations` — Audit `.bib` / `.tex` / `.md` for fabricated DOIs, title mismatches & retractions
 - `labclaw_search_verify_papers` — Free OpenAlex/arXiv retrieval + retraction filter + GB/T 7714 / APA 7th / BibTeX export
@@ -153,8 +159,9 @@ labclaw run "Sweep sparse retention ratios on 32k context" \
 
 | Command | Description |
 | --- | --- |
-| `labclaw demo` | Zero-key offline 3-second showcase generating a real 16:9 weekly `.pptx` (`--lang zh\|en`) |
-| `labclaw weekly [DIR]` | Scan any project repo (git, metrics, figures, crash logs, `.bib`/PDF) → `.pptx` (`--days`, `--cite-style`, `--template`) |
+| `labclaw demo` | Zero-key offline 3-second showcase generating a real 16:9 weekly `.pptx` (`--lang zh\|en`, `--theme`) |
+| `labclaw weekly [DIR]` | Scan any project repo (git, metrics, figures, crash logs, `.bib`/PDF) → `.pptx` + `.spec.json` (`--days`, `--theme`, `--logo`, `--cite-style`, `--template`) |
+| `labclaw render <SPEC>` | Re-validate (Citation/Metric guards) and re-render an edited `*.spec.json` into 16:9 `.pptx` in <0.2s (`--theme`, `--logo`, `--cite-style`) |
 | `labclaw verify <FILE>` | Live-audit DOIs, arXiv IDs & BibTeX entries for fabrications, mismatches & retractions (`--json`) |
 | `labclaw mcp` | Launch zero-dependency JSON-RPC 2.0 MCP Server over stdio (`--cwd`) |
 | `labclaw init` | Initialize a `.labclaw/` BYOK workspace (`--preset glm\|deepseek\|gemini\|qwen\|openai\|claude\|openrouter\|ollama`) |
@@ -163,7 +170,7 @@ labclaw run "Sweep sparse retention ratios on 32k context" \
 | `labclaw run "<goal>"` | Staged 5-phase autonomous research loop (`--repo`, `--ssh`, `--max-budget`, `--ppt`) |
 | `labclaw resume [run_id]` | Zero-waste recovery from sleep, network drops, remote jobs, or budget/step pauses (`--max-budget`, `--skip-phase`) |
 | `labclaw status` | Inspect run progress, checkpointed steps, token spend, remote jobs & failures (`--run`, `--failures`) |
-| `labclaw ppt` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence (`--days`, `--cite-style`, `--template`) |
+| `labclaw ppt` | Generate weekly `.pptx` from `.labclaw/state.db` SQLite evidence (`--days`, `--theme`, `--cite-style`, `--template`) |
 | `labclaw config doctor` | Verify BYOK env vars, local tools, and SSH `rsync`/`scp` readiness (`config ssh-test <host>`) |
 
 ---
